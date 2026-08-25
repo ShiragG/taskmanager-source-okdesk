@@ -14,8 +14,11 @@ from okdesk_source.mapping import (
     description_from_issue,
     issue_link,
     iter_attachments,
+    map_priorities_from_catalog,
     map_priority,
     normalize_base_url,
+    priority_code,
+    sequential_id,
     status_id_and_label,
     summary_title,
 )
@@ -92,6 +95,7 @@ class Plugin:
         self._client: OkdeskClient | None = None
         self._login: str | None = None
         self._password: str | None = None
+        self._priority_map: dict[str, int] = {}
 
     def set_settings(self, values: dict[str, str]) -> None:
         raw = (values or {}).get("base_url", "")
@@ -102,6 +106,7 @@ class Plugin:
         except ValueError as exc:
             raise SourceModuleError(str(exc), cause=exc) from exc
         self._client = OkdeskClient(self._base_url)
+        self._priority_map = {}
 
     def configure(self, *, login: str, password: str) -> None:
         if not self._base_url:
@@ -109,6 +114,7 @@ class Plugin:
         self._login = login
         self._password = password
         self._client = OkdeskClient(self._base_url)
+        self._priority_map = {}
         try:
             self._client.sign_in(login, password)
         except OkdeskApiError as exc:
@@ -155,6 +161,7 @@ class Plugin:
             rows = client.list_priorities()
         except OkdeskApiError as exc:
             raise SourceModuleError(str(exc), cause=exc) from exc
+        self._priority_map = map_priorities_from_catalog(rows)
         options: list[SourcePriorityOption] = []
         for row in rows:
             code = str(row.get("code") or row.get("id") or "").strip()
@@ -165,10 +172,23 @@ class Plugin:
                 SourcePriorityOption(
                     id=code,
                     label=label,
-                    mapped_priority=map_priority(code),
+                    mapped_priority=self._priority_map.get(code, map_priority(code)),
                 )
             )
         return options
+
+    def _mapped_priority(self, client: OkdeskClient, raw: Any) -> int:
+        if not self._priority_map:
+            try:
+                rows = client.list_priorities()
+            except OkdeskApiError as exc:
+                logger.warning("list_priorities failed: %s", exc)
+            else:
+                self._priority_map = map_priorities_from_catalog(rows)
+        code = priority_code(raw)
+        if code and code in self._priority_map:
+            return self._priority_map[code]
+        return map_priority(raw)
 
     def _row_to_summary(self, row: dict[str, Any]) -> SourceItemSummary | None:
         raw_id = row.get("id")
@@ -214,16 +234,23 @@ class Plugin:
     def _files_for_issue(
         self, client: OkdeskClient, issue: dict[str, Any], issue_id: str
     ) -> list[SourceFileMeta]:
+        path_id = sequential_id(issue) or issue_id
+        extra_attachments: list[Any] = []
+        try:
+            extra_attachments.extend(client.list_attachments(path_id))
+        except OkdeskApiError as exc:
+            logger.warning("list_attachments failed for %s: %s", path_id, exc)
         comment_attachments: list[Any] = []
         try:
-            for comment in client.list_comments(issue_id):
+            for comment in client.list_comments(path_id):
                 comment_attachments.extend(
                     comment.get("attachments") or comment.get("files") or []
                 )
         except OkdeskApiError as exc:
-            logger.warning("list_comments failed for %s: %s", issue_id, exc)
+            logger.warning("list_comments failed for %s: %s", path_id, exc)
         pairs = iter_attachments(
             issue.get("attachments") or issue.get("files"),
+            extra_attachments,
             comment_attachments,
         )
         return [SourceFileMeta(file_id=fid, name=name) for fid, name in pairs]
@@ -236,15 +263,16 @@ class Plugin:
         except OkdeskApiError as exc:
             raise SourceModuleError(str(exc), cause=exc) from exc
         issue_id = str(issue.get("id") or external_id)
+        number = sequential_id(issue) or issue_id
         sid, slabel = status_id_and_label(issue)
         files = self._files_for_issue(client, issue, issue_id)
         description = description_from_issue(issue)
         return SourceDraft(
             external_id=issue_id,
-            number=issue_id,
+            number=number,
             description=description,
-            priority=map_priority(issue.get("priority")),
-            links=[issue_link(client.base_url, issue_id)],
+            priority=self._mapped_priority(client, issue.get("priority")),
+            links=[issue_link(client.base_url, number)],
             files=files,
             source_label=self.display_name,
             source_status_id=sid,
@@ -266,6 +294,7 @@ class Plugin:
         except OkdeskApiError as exc:
             raise SourceModuleError(str(exc), cause=exc) from exc
         issue_id = str(issue.get("id") or external_id)
+        path_id = sequential_id(issue) or issue_id
         files = self._files_for_issue(client, issue, issue_id)
         saved: list[str] = []
         for meta in files:
@@ -275,7 +304,7 @@ class Plugin:
             if target.exists():
                 continue
             try:
-                data = client.download_attachment(issue_id, meta.file_id)
+                data = client.download_attachment(path_id, meta.file_id)
             except OkdeskApiError as exc:
                 logger.warning("download file %s failed: %s", meta.file_id, exc)
                 continue

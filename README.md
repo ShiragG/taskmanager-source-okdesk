@@ -1,7 +1,7 @@
 # taskmanager-source-okdesk
 
 Source module «Okdesk» for [TaskManager](https://github.com/ShiragG/TaskManager).
-Talks to a company Okdesk cabinet (`https://company.okdesk.ru`) via a Devise session (login/password + cookies), not official REST `api_token`.
+Talks to a company Okdesk cabinet (`https://company.okdesk.ru`) via a web-cabinet SPA session (login/password + cookies), not official REST `api_token`.
 
 ## Version
 

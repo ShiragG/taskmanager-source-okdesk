@@ -17,24 +17,163 @@ from okdesk_source.mapping import (
     default_selected_for_statuses,
     description_from_issue,
     issue_link,
+    map_priorities_from_catalog,
     map_priority,
     normalize_base_url,
 )
 from okdesk_source.plugin import Plugin, SourceModuleError
 
 
-SIGN_IN_HTML = (
-    "<html><head>"
-    '<meta name="csrf-token" content="csrf-abc">'
-    "</head><body>"
-    '<form action="/users/sign_in">'
-    '<input name="authenticity_token" value="csrf-abc">'
-    '<input name="user[email]">'
-    '<input name="user[password]">'
-    "</form></body></html>"
+SPA_SIGN_IN_HTML = (
+    '<!doctype html><html><head><meta charset="utf-8"/>'
+    '<meta name="csrf-token"/>'
+    '<script src="/assets/packs/js/auth_spa.js"></script>'
+    "</head><body><div id=\"root\"></div></body></html>"
 )
 
-DASHBOARD_HTML = "<html><body>Кабинет</body></html>"
+ISSUES_HTML = (
+    "<html><head>"
+    '<meta name="csrf-token" content="csrf-after-login">'
+    "</head><body></body></html>"
+)
+
+AUTH_LAYOUT = {
+    "csrfToken": "csrf-from-layout",
+    "accountInfo": {"title": "Example", "locale": "ru"},
+    "policy": {},
+}
+
+SESSION_OK = {"redirect": {"redirect_path": "https://example.okdesk.ru/"}}
+
+STATUSES_JSONAPI = {
+    "collection": [
+        {
+            "id": "1",
+            "type": "issueStatus",
+            "attributes": {
+                "code": "opened",
+                "name": "Открыта",
+                "final": False,
+                "position": 1,
+            },
+        },
+        {
+            "id": "2",
+            "type": "issueStatus",
+            "attributes": {
+                "code": "closed",
+                "name": "Закрыта",
+                "final": True,
+                "position": 2,
+            },
+        },
+    ]
+}
+
+PRIORITIES_JSONAPI = {
+    "collection": [
+        {
+            "id": "10",
+            "type": "priority",
+            "attributes": {"code": "1", "name": "Низкий", "position": 1},
+        },
+        {
+            "id": "11",
+            "type": "priority",
+            "attributes": {"code": "2", "name": "Срочный", "position": 2},
+        },
+        {
+            "id": "12",
+            "type": "priority",
+            "attributes": {"code": "3", "name": "Критичный", "position": 3},
+        },
+    ]
+}
+
+WORKSPACES_JSONAPI = {
+    "data": [
+        {
+            "id": "1",
+            "type": "entityWorkspace",
+            "attributes": {"entityType": "issue"},
+        }
+    ]
+}
+
+TABLES_JSONAPI = {
+    "records": {
+        "data": [
+            {
+                "id": "153",
+                "type": "tableIssue",
+                "attributes": {
+                    "sequentialId": 42,
+                    "title": "Тема списка",
+                    "status": {
+                        "id": "1",
+                        "type": "issueStatus",
+                        "attributes": {"code": "opened", "name": "Открыта"},
+                    },
+                    "priority": {
+                        "id": "11",
+                        "type": "priority",
+                        "attributes": {
+                            "code": "2",
+                            "name": "Срочный",
+                            "position": 2,
+                        },
+                    },
+                },
+            }
+        ]
+    }
+}
+
+ISSUE_CARD_JSONAPI = {
+    "data": {
+        "id": "153",
+        "type": "issue",
+        "attributes": {
+            "sequentialId": 42,
+            "title": "Тема",
+            "description": "Текст заявки",
+            "status": {
+                "id": "1",
+                "type": "issueStatus",
+                "attributes": {"code": "opened", "name": "Открыта"},
+            },
+            "priority": {
+                "id": "11",
+                "type": "priority",
+                "attributes": {"code": "2", "name": "Срочный", "position": 2},
+            },
+        },
+    }
+}
+
+ATTACHMENTS_JSONAPI = {
+    "data": [
+        {
+            "id": "8",
+            "type": "attachment",
+            "attributes": {"fileName": "photo.jpg"},
+        }
+    ]
+}
+
+HISTORY_JSONAPI = {
+    "collection": [
+        {
+            "id": "90",
+            "type": "historyEvent",
+            "attributes": {
+                "attachments": [
+                    {"id": "9", "fileName": "note.txt"},
+                ]
+            },
+        }
+    ]
+}
 
 
 class _Clock:
@@ -53,18 +192,66 @@ class _Clock:
 def _client(clock: _Clock | None = None) -> OkdeskClient:
     clock = clock or _Clock()
     return OkdeskClient(
-        "https://pkz.okdesk.ru/",
+        "https://example.okdesk.ru/",
         monotonic=clock.monotonic,
         sleeper=clock.sleep,
     )
 
 
+def _json(payload: object) -> bytes:
+    return json.dumps(payload).encode("utf-8")
+
+
+def _header(headers: dict[str, str], name: str) -> str | None:
+    wanted = name.lower()
+    for key, value in headers.items():
+        if key.lower() == wanted:
+            return value
+    return None
+
+
+def _cabinet_http(calls: list[tuple[str, str, bytes | None, dict[str, str]]]):
+    def fake_http(req):
+        method = req.get_method()
+        url = req.full_url
+        headers = {str(k): str(v) for k, v in req.header_items()}
+        calls.append((method, url, req.data, headers))
+        assert "/api/v1/" not in url
+        if method in ("PATCH", "PUT", "DELETE") and "entity_workspaces" in url:
+            raise AssertionError(f"must not write filters: {method} {url}")
+        if method == "GET" and url.endswith("/users/sign_in"):
+            return 200, {"Content-Type": "text/html"}, SPA_SIGN_IN_HTML.encode(), url
+        if method == "GET" and "/web_api/layouts/auth" in url:
+            return 200, {"Content-Type": "application/json"}, _json(AUTH_LAYOUT), url
+        if method == "POST" and url.endswith("/web_api/sessions"):
+            return 200, {"Content-Type": "application/json"}, _json(SESSION_OK), url
+        if method == "GET" and url.rstrip("/").endswith("/issues") and "view_types" not in url:
+            return 200, {"Content-Type": "text/html"}, ISSUES_HTML.encode(), url
+        if method == "GET" and "/collections/issue_statuses" in url:
+            return 200, {"Content-Type": "application/json"}, _json(STATUSES_JSONAPI), url
+        if method == "GET" and "/collections/priorities" in url:
+            return 200, {"Content-Type": "application/json"}, _json(PRIORITIES_JSONAPI), url
+        if method == "GET" and "/entity_workspaces" in url:
+            return 200, {"Content-Type": "application/json"}, _json(WORKSPACES_JSONAPI), url
+        if method == "GET" and "/issues/view_types/tables" in url:
+            return 200, {"Content-Type": "application/json"}, _json(TABLES_JSONAPI), url
+        if method == "GET" and url.endswith("/issues/153"):
+            return 200, {"Content-Type": "application/json"}, _json(ISSUE_CARD_JSONAPI), url
+        if method == "GET" and url.endswith("/issues/153/attachments"):
+            return 200, {"Content-Type": "application/json"}, _json(ATTACHMENTS_JSONAPI), url
+        if method == "GET" and "/history_events" in url:
+            return 200, {"Content-Type": "application/json"}, _json(HISTORY_JSONAPI), url
+        raise AssertionError(f"unexpected {method} {url}")
+
+    return fake_http
+
+
 def test_normalize_base_url_strips_slash():
-    assert normalize_base_url("https://pkz.okdesk.ru/") == "https://pkz.okdesk.ru"
-    assert normalize_base_url("pkz.okdesk.ru") == "https://pkz.okdesk.ru"
+    assert normalize_base_url("https://example.okdesk.ru/") == "https://example.okdesk.ru"
+    assert normalize_base_url("example.okdesk.ru") == "https://example.okdesk.ru"
 
 
-def test_map_priority():
+def test_map_priority_english_fallback():
     assert map_priority("low") == 10
     assert map_priority("normal") == 5
     assert map_priority("high") == 2
@@ -74,10 +261,23 @@ def test_map_priority():
     assert map_priority(None) == 5
 
 
+def test_map_priorities_from_catalog_by_position():
+    mapped = map_priorities_from_catalog(
+        [
+            {"code": "1", "name": "Низкий", "position": 1},
+            {"code": "2", "name": "Срочный", "position": 2},
+            {"code": "3", "name": "Критичный", "position": 3},
+        ]
+    )
+    assert mapped["1"] == 10
+    assert mapped["3"] == 0
+    assert mapped["2"] == 5
+
+
 def test_issue_link():
-    name, url = issue_link("https://pkz.okdesk.ru", 153)
+    name, url = issue_link("https://example.okdesk.ru", 42)
     assert name == "Okdesk"
-    assert url == "https://pkz.okdesk.ru/issues/153"
+    assert url == "https://example.okdesk.ru/issues/42"
 
 
 def test_description_title_and_body_without_comments():
@@ -111,8 +311,13 @@ def test_default_selected_none_without_final_flag():
     assert selected == {"opened": False, "closed": False}
 
 
-def test_extract_csrf():
-    assert extract_csrf(SIGN_IN_HTML) == "csrf-abc"
+def test_extract_csrf_from_filled_meta():
+    assert extract_csrf(ISSUES_HTML) == "csrf-after-login"
+
+
+def test_extract_csrf_empty_spa_meta_raises():
+    with pytest.raises(OkdeskApiError):
+        extract_csrf(SPA_SIGN_IN_HTML)
 
 
 def test_set_settings_without_url_raises():
@@ -127,48 +332,53 @@ def test_set_settings_without_url_raises():
 
 def test_set_settings_normalizes_url():
     plugin = Plugin()
-    plugin.set_settings({"base_url": "https://pkz.okdesk.ru/"})
-    assert plugin._base_url == "https://pkz.okdesk.ru"
+    plugin.set_settings({"base_url": "https://example.okdesk.ru/"})
+    assert plugin._base_url == "https://example.okdesk.ru"
 
 
-def test_sign_in_posts_csrf_and_credentials():
+def test_sign_in_uses_spa_layouts_auth_and_web_api_sessions():
     client = _client()
-    calls: list[tuple[str, str]] = []
+    calls: list[tuple[str, str, bytes | None, dict[str, str]]] = []
 
-    def fake_http(req):
-        method = req.get_method()
-        url = req.full_url
-        calls.append((method, url))
-        assert "/api/v1/" not in url
-        if method == "GET" and url.endswith("/users/sign_in"):
-            return 200, {"Content-Type": "text/html"}, SIGN_IN_HTML.encode(), url
-        if method == "POST" and url.endswith("/users/sign_in"):
-            body = req.data.decode("utf-8")
-            assert "authenticity_token=csrf-abc" in body
-            assert "user%5Bemail%5D=user%40ex.com" in body or "user[email]" in body
-            assert "secret" in body
-            return (
-                200,
-                {"Content-Type": "text/html"},
-                DASHBOARD_HTML.encode(),
-                "https://pkz.okdesk.ru/issues",
-            )
-        raise AssertionError(f"unexpected {method} {url}")
-
-    with patch.object(client, "_do_http", side_effect=fake_http):
-        client.sign_in("user@ex.com", "secret")
+    with patch.object(client, "_do_http", side_effect=_cabinet_http(calls)):
+        client.sign_in("user", "secret")
     assert client.has_session
-    assert [c[0] for c in calls] == ["GET", "POST"]
+
+    methods_urls = [(m, u) for m, u, _b, _h in calls]
+    assert methods_urls[0][0] == "GET" and methods_urls[0][1].endswith("/users/sign_in")
+    assert methods_urls[1][0] == "GET" and "/web_api/layouts/auth" in methods_urls[1][1]
+    assert methods_urls[2] == ("POST", "https://example.okdesk.ru/web_api/sessions")
+    assert any(m == "GET" and u.rstrip("/").endswith("/issues") for m, u in methods_urls)
+    assert all(not u.endswith("/users/sign_in") or m == "GET" for m, u in methods_urls)
+
+    post_headers = calls[2][3]
+    post_body = json.loads(calls[2][2].decode("utf-8"))
+    assert post_body == {
+        "user": {"login": "user", "password": "secret", "remember_me": False}
+    }
+    assert _header(post_headers, "X-CSRF-Token") == "csrf-from-layout"
+    assert _header(post_headers, "Content-Type") == "application/json"
+    assert _header(post_headers, "Accept") == "application/json"
+    assert _header(post_headers, "ResponseFormat") == "serialized_object"
+    assert _header(post_headers, "X-Requested-With") == "XMLHttpRequest"
+    ua = _header(post_headers, "User-Agent") or ""
+    assert "Chrome" in ua
+    assert "taskmanager-source-okdesk" not in ua
 
 
 def test_sign_in_two_factor_errors():
     client = _client()
 
     def fake_http(req):
-        html = (
-            SIGN_IN_HTML.replace("</form>", '<input name="user[otp]"></form>')
-        )
-        return 200, {"Content-Type": "text/html"}, html.encode(), req.full_url
+        url = req.full_url
+        if req.get_method() == "GET" and url.endswith("/users/sign_in"):
+            return 200, {"Content-Type": "text/html"}, SPA_SIGN_IN_HTML.encode(), url
+        if "/web_api/layouts/auth" in url:
+            return 200, {"Content-Type": "application/json"}, _json(AUTH_LAYOUT), url
+        if url.endswith("/web_api/sessions"):
+            payload = {"redirect": {"redirect_path": "/web_api/otp/sessions/new"}}
+            return 200, {"Content-Type": "application/json"}, _json(payload), url
+        raise AssertionError(url)
 
     with patch.object(client, "_do_http", side_effect=fake_http):
         with pytest.raises(OkdeskApiError, match="второй фактор"):
@@ -178,14 +388,12 @@ def test_sign_in_two_factor_errors():
 def test_throttle_waits_500ms_across_three_requests():
     clock = _Clock()
     client = _client(clock)
+    calls: list[tuple[str, str, bytes | None, dict[str, str]]] = []
 
-    def fake_http(req):
-        return 200, {"Content-Type": "application/json"}, b"[]", req.full_url
-
-    with patch.object(client, "_do_http", side_effect=fake_http):
+    with patch.object(client, "_do_http", side_effect=_cabinet_http(calls)):
         client.list_statuses()
         client.list_priorities()
-        client.list_issues(page=1)
+        client.list_statuses()
     assert len(clock.sleeps) == 2
     assert clock.sleeps[0] == pytest.approx(MIN_INTERVAL_SEC)
     assert clock.sleeps[1] == pytest.approx(MIN_INTERVAL_SEC)
@@ -208,9 +416,70 @@ def test_429_retries_once_then_errors():
     assert 2.0 in clock.sleeps
 
 
+def test_list_statuses_reads_jsonapi_collection():
+    client = _client()
+    calls: list[tuple[str, str, bytes | None, dict[str, str]]] = []
+    with patch.object(client, "_do_http", side_effect=_cabinet_http(calls)):
+        rows = client.list_statuses()
+    assert any("/collections/issue_statuses" in u for _m, u, _b, _h in calls)
+    assert not any("/issues/statuses" in u for _m, u, _b, _h in calls)
+    by_code = {row["code"]: row for row in rows}
+    assert by_code["opened"]["name"] == "Открыта"
+    assert by_code["opened"]["final"] is False
+    assert by_code["closed"]["final"] is True
+
+
+def test_list_issues_uses_workspace_tab_and_records_data():
+    client = _client()
+    calls: list[tuple[str, str, bytes | None, dict[str, str]]] = []
+    with patch.object(client, "_do_http", side_effect=_cabinet_http(calls)):
+        rows = client.list_issues(page=1)
+    urls = [u for _m, u, _b, _h in calls]
+    assert any("/entity_workspaces" in u and "entity_type=issue" in u for u in urls)
+    tables = [u for u in urls if "/issues/view_types/tables" in u]
+    assert tables
+    assert "entity_id=1" in tables[0]
+    assert "page=1" in tables[0]
+    assert all(m == "GET" for m, _u, _b, _h in calls)
+    assert rows[0]["id"] == "153"
+    assert rows[0]["sequentialId"] == 42
+    assert rows[0]["title"] == "Тема списка"
+    assert rows[0]["status"]["code"] == "opened"
+
+
+def test_list_issues_without_entity_id_is_not_used():
+    client = _client()
+    calls: list[tuple[str, str, bytes | None, dict[str, str]]] = []
+    with patch.object(client, "_do_http", side_effect=_cabinet_http(calls)):
+        client.list_issues(page=1)
+    tables = [u for _m, u, _b, _h in calls if "/issues/view_types/tables" in u]
+    assert tables
+    assert all("entity_id=" in u for u in tables)
+
+
+def test_refuses_to_write_entity_workspace_filters():
+    client = _client()
+    with pytest.raises(OkdeskApiError, match="фильтр"):
+        client._request("PATCH", "/entity_workspaces/1")
+    with pytest.raises(OkdeskApiError, match="фильтр"):
+        client._request("DELETE", "/entity_workspaces/1")
+
+
+def test_get_issue_unwraps_jsonapi_card():
+    client = _client()
+    calls: list[tuple[str, str, bytes | None, dict[str, str]]] = []
+    with patch.object(client, "_do_http", side_effect=_cabinet_http(calls)):
+        issue = client.get_issue("153")
+    assert issue["id"] == "153"
+    assert issue["sequentialId"] == 42
+    assert issue["title"] == "Тема"
+    assert issue["description"] == "Текст заявки"
+    assert issue["status"]["code"] == "opened"
+
+
 def test_list_statuses_default_selected_via_plugin():
     plugin = Plugin()
-    plugin.set_settings({"base_url": "https://pkz.okdesk.ru"})
+    plugin.set_settings({"base_url": "https://example.okdesk.ru"})
     plugin._login = "u"
     plugin._password = "p"
     plugin._client = _client()
@@ -228,7 +497,7 @@ def test_list_statuses_default_selected_via_plugin():
 
 def test_list_statuses_no_final_selects_none():
     plugin = Plugin()
-    plugin.set_settings({"base_url": "https://pkz.okdesk.ru"})
+    plugin.set_settings({"base_url": "https://example.okdesk.ru"})
     plugin._login = "u"
     plugin._password = "p"
     plugin._client = _client()
@@ -239,41 +508,69 @@ def test_list_statuses_no_final_selects_none():
     assert options[0].default_selected is False
 
 
+def test_plugin_list_priorities_maps_by_catalog_position():
+    plugin = Plugin()
+    plugin.set_settings({"base_url": "https://example.okdesk.ru"})
+    plugin._login = "u"
+    plugin._password = "p"
+    plugin._client = _client()
+    plugin._client._authenticated = True
+    rows = [
+        {"code": "1", "name": "Низкий", "position": 1},
+        {"code": "2", "name": "Срочный", "position": 2},
+        {"code": "3", "name": "Критичный", "position": 3},
+    ]
+    with patch.object(plugin._client, "list_priorities", return_value=rows):
+        options = plugin.list_priorities()
+    by_id = {o.id: o for o in options}
+    assert by_id["1"].mapped_priority == 10
+    assert by_id["2"].mapped_priority == 5
+    assert by_id["3"].mapped_priority == 0
+
+
 def test_get_item_maps_fields():
     plugin = Plugin()
-    plugin.set_settings({"base_url": "https://pkz.okdesk.ru"})
+    plugin.set_settings({"base_url": "https://example.okdesk.ru"})
     plugin._login = "u"
     plugin._password = "p"
     plugin._client = _client()
     plugin._client._authenticated = True
     issue = {
         "id": 153,
+        "sequentialId": 42,
         "title": "Тема",
         "description": "Текст",
-        "priority": {"code": "critical", "name": "Критичный"},
+        "priority": {"code": "2", "name": "Срочный", "position": 2},
         "status": {"code": "opened", "name": "Открыта"},
         "attachments": [
-            {"id": 8, "attachment_file_name": "photo.jpg"},
+            {"id": 8, "fileName": "photo.jpg"},
         ],
     }
     comments = [
         {
             "id": 1,
             "content": "комментарий не в описание",
-            "attachments": [{"id": 9, "attachment_file_name": "note.txt"}],
+            "attachments": [{"id": 9, "fileName": "note.txt"}],
         }
+    ]
+    priorities = [
+        {"code": "1", "name": "Низкий", "position": 1},
+        {"code": "2", "name": "Срочный", "position": 2},
+        {"code": "3", "name": "Критичный", "position": 3},
     ]
     with (
         patch.object(plugin._client, "get_issue", return_value=issue),
+        patch.object(plugin._client, "list_attachments", return_value=[]),
         patch.object(plugin._client, "list_comments", return_value=comments),
+        patch.object(plugin._client, "list_priorities", return_value=priorities),
     ):
         draft = plugin.get_item("153")
-    assert draft.number == "153"
+    assert draft.number == "42"
     assert draft.external_id == "153"
-    assert draft.priority == 0
+    assert draft.priority == 5
     assert draft.description == "Тема\n\nТекст"
     assert "комментарий" not in draft.description
-    assert draft.links[0] == ("Okdesk", "https://pkz.okdesk.ru/issues/153")
+    assert draft.links[0] == ("Okdesk", "https://example.okdesk.ru/issues/42")
     names = {f.name for f in draft.files}
     assert names == {"photo.jpg", "note.txt"}
     assert draft.source_status_id == "opened"
@@ -282,7 +579,7 @@ def test_get_item_maps_fields():
 
 def test_download_skips_existing(tmp_path: Path):
     plugin = Plugin()
-    plugin.set_settings({"base_url": "https://pkz.okdesk.ru"})
+    plugin.set_settings({"base_url": "https://example.okdesk.ru"})
     plugin._login = "u"
     plugin._password = "p"
     plugin._client = _client()
@@ -300,6 +597,7 @@ def test_download_skips_existing(tmp_path: Path):
     }
     with (
         patch.object(plugin._client, "get_issue", return_value=issue),
+        patch.object(plugin._client, "list_attachments", return_value=[]),
         patch.object(plugin._client, "list_comments", return_value=[]),
         patch.object(plugin._client, "download_attachment", return_value=b"data"),
     ):
@@ -310,20 +608,19 @@ def test_download_skips_existing(tmp_path: Path):
 
 def test_cabinet_paths_never_hit_api_v1():
     client = _client()
-    urls: list[str] = []
-
-    def fake_http(req):
-        urls.append(req.full_url)
-        return 200, {"Content-Type": "application/json"}, b"[]", req.full_url
-
-    with patch.object(client, "_do_http", side_effect=fake_http):
+    calls: list[tuple[str, str, bytes | None, dict[str, str]]] = []
+    with patch.object(client, "_do_http", side_effect=_cabinet_http(calls)):
         client.list_statuses()
         client.list_priorities()
         client.list_issues(page=1, status_filters=["opened"])
+    urls = [u for _m, u, _b, _h in calls]
     assert urls
     assert all("/api/v1/" not in u for u in urls)
-    assert any("/issues/statuses" in u for u in urls)
-    assert any("status_codes" in u for u in urls)
+    assert any("/collections/issue_statuses" in u for u in urls)
+    assert any("/collections/priorities" in u for u in urls)
+    assert not any("/issues/statuses" in u for u in urls)
+    assert not any("/issues/list" in u for u in urls)
+    assert not any("status_codes" in u for u in urls)
 
 
 def test_plugin_manifest_fields():
@@ -334,8 +631,8 @@ def test_plugin_manifest_fields():
     assert p.api_version.startswith("1")
     assert p.display_name == "Okdesk"
     assert p.version == module_version()
-    assert module_version() in USER_AGENT
-    assert USER_AGENT.startswith("taskmanager-source-okdesk/")
+    assert "Chrome" in USER_AGENT
+    assert "taskmanager-source-okdesk" not in USER_AGENT
 
 
 def test_build_zip_contains_plugin_json(tmp_path: Path):

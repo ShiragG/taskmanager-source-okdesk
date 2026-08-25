@@ -49,6 +49,46 @@ def map_priority(raw: Any) -> int:
     return 5
 
 
+def map_priorities_from_catalog(rows: list[dict[str, Any]]) -> dict[str, int]:
+    """Map catalog order: first position → 10, last → 0 (company codes are not low/normal/high)."""
+    items: list[tuple[float, str]] = []
+    for row in rows:
+        code = str(row.get("code") or row.get("id") or "").strip()
+        if not code:
+            continue
+        pos = row.get("position")
+        try:
+            order = float(pos)
+        except (TypeError, ValueError):
+            order = float(len(items))
+        items.append((order, code))
+    items.sort(key=lambda item: (item[0], item[1]))
+    n = len(items)
+    mapped: dict[str, int] = {}
+    for index, (_order, code) in enumerate(items):
+        if n == 1:
+            mapped[code] = 10
+        else:
+            mapped[code] = int(round(10 * (n - 1 - index) / (n - 1)))
+    return mapped
+
+
+def priority_code(raw: Any) -> str:
+    if isinstance(raw, dict):
+        return str(raw.get("code") or raw.get("id") or "").strip()
+    return str(raw or "").strip()
+
+
+def sequential_id(issue: dict[str, Any]) -> str | None:
+    raw = issue.get("sequentialId")
+    if raw is None:
+        raw = issue.get("sequential_id")
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    return text or None
+
+
 def issue_link(base_url: str, issue_id: str | int) -> tuple[str, str]:
     return SOURCE_LINK_NAME, f"{base_url.rstrip('/')}/issues/{issue_id}"
 
@@ -102,7 +142,14 @@ def summary_title(item: dict[str, Any]) -> str:
 
 
 def attachment_name(meta: dict[str, Any], fallback_id: str) -> str:
-    for key in ("attachment_file_name", "file_name", "filename", "name"):
+    for key in (
+        "attachment_file_name",
+        "attachmentFileName",
+        "fileName",
+        "file_name",
+        "filename",
+        "name",
+    ):
         val = meta.get(key)
         if val:
             return str(val)

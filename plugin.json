@@ -1,0 +1,18 @@
+{
+  "id": "okdesk",
+  "display_name": "Okdesk",
+  "version": "0.1.0",
+  "api_version": "1",
+  "entry": "okdesk_source.plugin:Plugin",
+  "update": {
+    "asset_name": "taskmanager-source-okdesk.zip",
+    "asset_pattern": ""
+  },
+  "settings": [
+    {
+      "key": "base_url",
+      "label": "URL",
+      "placeholder": "https://company.okdesk.ru"
+    }
+  ]
+}

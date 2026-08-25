@@ -235,10 +235,15 @@ def _cabinet_http(calls: list[tuple[str, str, bytes | None, dict[str, str]]]):
             return 200, {"Content-Type": "application/json"}, _json(WORKSPACES_JSONAPI), url
         if method == "GET" and "/issues/view_types/tables" in url:
             return 200, {"Content-Type": "application/json"}, _json(TABLES_JSONAPI), url
-        if method == "GET" and url.endswith("/issues/153"):
-            return 200, {"Content-Type": "application/json"}, _json(ISSUE_CARD_JSONAPI), url
-        if method == "GET" and url.endswith("/issues/153/attachments"):
+        path = url.split("?", 1)[0]
+        if method == "GET" and path.endswith("/issues/42/attachments"):
             return 200, {"Content-Type": "application/json"}, _json(ATTACHMENTS_JSONAPI), url
+        if method == "GET" and path.endswith("/issues/153"):
+            return 200, {"Content-Type": "application/json"}, _json(ISSUE_CARD_JSONAPI), url
+        if method == "GET" and path.endswith("/issues/153/attachments"):
+            return 200, {"Content-Type": "application/json"}, _json(ATTACHMENTS_JSONAPI), url
+        if method == "GET" and path.endswith("/issues/42"):
+            return 406, {"Content-Type": "text/html"}, b"404 page not found", url
         if method == "GET" and "/history_events" in url:
             return 200, {"Content-Type": "application/json"}, _json(HISTORY_JSONAPI), url
         raise AssertionError(f"unexpected {method} {url}")
@@ -422,11 +427,74 @@ def test_list_statuses_reads_jsonapi_collection():
     with patch.object(client, "_do_http", side_effect=_cabinet_http(calls)):
         rows = client.list_statuses()
     assert any("/collections/issue_statuses" in u for _m, u, _b, _h in calls)
+    assert any("page=1" in u for _m, u, _b, _h in calls)
     assert not any("/issues/statuses" in u for _m, u, _b, _h in calls)
     by_code = {row["code"]: row for row in rows}
     assert by_code["opened"]["name"] == "Открыта"
     assert by_code["opened"]["final"] is False
     assert by_code["closed"]["final"] is True
+
+
+def test_list_statuses_redirect_is_error_not_empty():
+    client = _client()
+
+    def fake_http(req):
+        payload = {"redirect": {"redirect_path": "/issues"}}
+        return 200, {"Content-Type": "application/json"}, _json(payload), req.full_url
+
+    with patch.object(client, "_do_http", side_effect=fake_http):
+        with pytest.raises(OkdeskApiError, match="redirect"):
+            client.list_statuses()
+
+
+def test_list_statuses_paginates_until_last_page():
+    client = _client()
+    calls: list[str] = []
+
+    def fake_http(req):
+        url = req.full_url
+        calls.append(url)
+        if "page=1" in url:
+            payload = {"collection": [], "is_last_page": False}
+        elif "page=2" in url:
+            payload = {
+                "collection": [
+                    {
+                        "id": "3",
+                        "type": "issueStatus",
+                        "attributes": {"name": "В работе", "final": False},
+                    }
+                ],
+                "is_last_page": True,
+            }
+        else:
+            raise AssertionError(url)
+        return 200, {"Content-Type": "application/json"}, _json(payload), url
+
+    with patch.object(client, "_do_http", side_effect=fake_http):
+        rows = client.list_statuses()
+    assert len(calls) == 2
+    assert "page=1" in calls[0]
+    assert "page=2" in calls[1]
+    assert rows[0]["id"] == "3"
+    assert rows[0]["name"] == "В работе"
+    assert not rows[0].get("code")
+
+
+def test_plugin_list_statuses_uses_id_when_code_missing():
+    plugin = Plugin()
+    plugin.set_settings({"base_url": "https://example.okdesk.ru"})
+    plugin._login = "u"
+    plugin._password = "p"
+    plugin._client = _client()
+    plugin._client._authenticated = True
+    rows = [{"id": "7", "name": "Прочее", "final": False}]
+    with patch.object(plugin._client, "list_statuses", return_value=rows):
+        options = plugin.list_statuses()
+    assert len(options) == 1
+    assert options[0].id == "7"
+    assert options[0].label == "Прочее"
+    assert options[0].default_selected is True
 
 
 def test_list_issues_uses_workspace_tab_and_records_data():
@@ -475,6 +543,48 @@ def test_get_issue_unwraps_jsonapi_card():
     assert issue["title"] == "Тема"
     assert issue["description"] == "Текст заявки"
     assert issue["status"]["code"] == "opened"
+    assert not any("/issues/view_types/tables" in u for _m, u, _b, _h in calls)
+
+
+@pytest.mark.parametrize("status", [406, 404])
+def test_get_issue_resolves_sequential_id_after_html_route(status: int):
+    client = _client()
+    calls: list[tuple[str, str, bytes | None, dict[str, str]]] = []
+    inner = _cabinet_http(calls)
+
+    def fake_http(req):
+        path = req.full_url.split("?", 1)[0]
+        if req.get_method() == "GET" and path.endswith("/issues/42"):
+            calls.append((req.get_method(), req.full_url, req.data, {str(k): str(v) for k, v in req.header_items()}))
+            return status, {"Content-Type": "text/html"}, b"404 page not found", req.full_url
+        return inner(req)
+
+    with patch.object(client, "_do_http", side_effect=fake_http):
+        issue = client.get_issue("42")
+    assert issue["id"] == "153"
+    assert issue["sequentialId"] == 42
+    urls = [u.split("?", 1)[0] for _m, u, _b, _h in calls]
+    assert any(u.endswith("/issues/42") for u in urls)
+    assert any("/issues/view_types/tables" in u for _m, u, _b, _h in calls)
+    assert any(u.endswith("/issues/153") for u in urls)
+    assert all(m == "GET" for m, _u, _b, _h in calls)
+
+
+def test_get_item_resolves_sequential_number():
+    plugin = Plugin()
+    plugin.set_settings({"base_url": "https://example.okdesk.ru"})
+    plugin._login = "u"
+    plugin._password = "p"
+    plugin._client = _client()
+    plugin._client._authenticated = True
+    calls: list[tuple[str, str, bytes | None, dict[str, str]]] = []
+    with patch.object(plugin._client, "_do_http", side_effect=_cabinet_http(calls)):
+        draft = plugin.get_item("42")
+    assert draft.external_id == "153"
+    assert draft.number == "42"
+    assert draft.links[0] == ("Okdesk", "https://example.okdesk.ru/issues/42")
+    assert any("/issues/view_types/tables" in u for _m, u, _b, _h in calls)
+    assert any(u.split("?", 1)[0].endswith("/issues/153") for _m, u, _b, _h in calls)
 
 
 def test_list_statuses_default_selected_via_plugin():

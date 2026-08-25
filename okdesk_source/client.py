@@ -17,12 +17,14 @@ import urllib.parse
 import urllib.request
 from typing import Any, Callable
 
-from okdesk_source.mapping import normalize_base_url
+from okdesk_source.mapping import normalize_base_url, sequential_id
 
 logger = logging.getLogger(__name__)
 
 MIN_INTERVAL_SEC = 0.5
 PAGE_SIZE = 50
+MAX_COLLECTION_PAGES = 50
+MAX_TABLE_PAGES = 100
 BROWSER_USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
@@ -144,6 +146,47 @@ def _as_list(data: Any) -> list[Any]:
     return []
 
 
+def _looks_like_list_payload(data: Any) -> bool:
+    if isinstance(data, list):
+        return True
+    if not isinstance(data, dict):
+        return False
+    if isinstance(data.get("collection"), list):
+        return True
+    records = data.get("records")
+    if isinstance(records, dict) and isinstance(records.get("data"), list):
+        return True
+    if isinstance(data.get("data"), list):
+        return True
+    return any(isinstance(data.get(key), list) for key in ("issues", "items", "statuses", "priorities"))
+
+
+def _is_last_page(data: Any) -> bool:
+    if not isinstance(data, dict):
+        return True
+    if "is_last_page" in data:
+        return bool(data["is_last_page"])
+    if "isLastPage" in data:
+        return bool(data["isLastPage"])
+    return True
+
+
+def _raise_unless_list_payload(data: Any, path: str) -> None:
+    if _looks_like_list_payload(data):
+        return
+    hint = ""
+    if isinstance(data, dict) and "redirect" in data:
+        redirect = data.get("redirect")
+        if isinstance(redirect, dict):
+            hint = str(redirect.get("redirect_path") or "")
+        raise OkdeskApiError(
+            f"Okdesk вернул redirect вместо данных ({path}"
+            + (f" → {hint}" if hint else "")
+            + ")"
+        )
+    raise OkdeskApiError(f"Неожиданный ответ {path}")
+
+
 def _csrf_from_layout(payload: Any) -> str | None:
     if not isinstance(payload, dict):
         return None
@@ -223,14 +266,10 @@ class OkdeskClient:
             logger.debug("CSRF after login not in /issues HTML; keeping layouts token")
 
     def list_statuses(self) -> list[dict[str, Any]]:
-        data = self._request_json("GET", "/collections/issue_statuses")
-        rows = [flatten_resource(row) for row in _as_list(data)]
-        return [row for row in rows if isinstance(row, dict)]
+        return self._list_collection("/collections/issue_statuses")
 
     def list_priorities(self) -> list[dict[str, Any]]:
-        data = self._request_json("GET", "/collections/priorities")
-        rows = [flatten_resource(row) for row in _as_list(data)]
-        return [row for row in rows if isinstance(row, dict)]
+        return self._list_collection("/collections/priorities")
 
     def list_issues(
         self,
@@ -245,6 +284,7 @@ class OkdeskClient:
             ("per_page", str(PAGE_SIZE)),
         ]
         data = self._request_json("GET", "/issues/view_types/tables", params=params)
+        _raise_unless_list_payload(data, "/issues/view_types/tables")
         rows = [flatten_resource(row) for row in _as_list(data)]
         rows = [row for row in rows if isinstance(row, dict)]
         if status_filters:
@@ -254,10 +294,18 @@ class OkdeskClient:
         return rows
 
     def get_issue(self, issue_id: str | int) -> dict[str, Any]:
-        data = self._request_json("GET", f"/issues/{issue_id}")
-        resource = _issue_payload(data)
+        key = str(issue_id).strip()
+        if not key:
+            raise OkdeskApiError("Пустой идентификатор заявки")
+        resource = self._try_issue_card(key)
+        if resource is not None:
+            return resource
+        internal = self._find_internal_id_by_sequential(key)
+        if not internal or internal == key:
+            raise OkdeskApiError(f"Не удалось открыть заявку {key}")
+        resource = self._try_issue_card(internal)
         if resource is None:
-            raise OkdeskApiError(f"Неожиданный ответ /issues/{issue_id}")
+            raise OkdeskApiError(f"Неожиданный ответ /issues/{internal}")
         return resource
 
     def list_attachments(self, issue_id: str | int) -> list[dict[str, Any]]:
@@ -308,6 +356,7 @@ class OkdeskClient:
             "/entity_workspaces",
             params=[("entity_type", "issue")],
         )
+        _raise_unless_list_payload(data, "/entity_workspaces")
         for row in _as_list(data):
             flat = flatten_resource(row)
             if not isinstance(flat, dict):
@@ -317,6 +366,43 @@ class OkdeskClient:
                 self._issue_workspace_id = str(wid)
                 return self._issue_workspace_id
         raise OkdeskApiError("Нет вкладки списка заявок (entity_workspaces)")
+
+    def _list_collection(self, path: str) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for page in range(1, MAX_COLLECTION_PAGES + 1):
+            data = self._request_json("GET", path, params=[("page", str(page))])
+            _raise_unless_list_payload(data, path)
+            for row in _as_list(data):
+                flat = flatten_resource(row)
+                if isinstance(flat, dict):
+                    rows.append(flat)
+            if _is_last_page(data):
+                return rows
+        return rows
+
+    def _try_issue_card(self, issue_id: str) -> dict[str, Any] | None:
+        try:
+            data = self._request_json("GET", f"/issues/{issue_id}")
+        except OkdeskApiError as exc:
+            if exc.status in (404, 406):
+                return None
+            raise
+        return _issue_payload(data)
+
+    def _find_internal_id_by_sequential(self, sequential: str) -> str | None:
+        wanted = sequential.strip()
+        for page in range(1, MAX_TABLE_PAGES + 1):
+            rows = self.list_issues(page=page)
+            for row in rows:
+                sid = sequential_id(row)
+                if sid is None or str(sid).strip() != wanted:
+                    continue
+                raw = row.get("id")
+                if raw is not None and str(raw).strip():
+                    return str(raw).strip()
+            if len(rows) < PAGE_SIZE:
+                return None
+        return None
 
     def _headers(self, *, json_mode: bool, content_type: str | None = None) -> dict[str, str]:
         headers = {

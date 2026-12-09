@@ -1,7 +1,7 @@
 # taskmanager-source-okdesk
 
 Source module «Okdesk» for [TaskManager](https://github.com/ShiragG/TaskManager).
-Talks to a company Okdesk cabinet (`https://company.okdesk.ru`) via a web-cabinet SPA session (login/password + cookies), not official REST `api_token`.
+Talks to the company Okdesk account (`https://pkz.okdesk.ru`) via REST API v1 with a single `?api_token=<token>` (token auth, no login/password).
 
 ## Version
 
@@ -17,7 +17,7 @@ python scripts/build_zip.py
 # → dist/taskmanager-source-okdesk.zip
 ```
 
-Install into TaskManager: Settings → modules → GitHub URL `https://github.com/ShiragG/taskmanager-source-okdesk` → download, or copy the zip to `modules/okdesk.zip`. Set the company URL on the module card, then login/password.
+Install into TaskManager: Settings → modules → GitHub URL `https://github.com/ShiragG/taskmanager-source-okdesk` → download, or copy the zip to `modules/okdesk.zip`. On the module card choose the **Токен** auth method and paste the api token (the account URL is fixed).
 
 ## Tests
 

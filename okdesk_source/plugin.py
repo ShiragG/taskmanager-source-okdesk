@@ -12,13 +12,11 @@ from okdesk_source.manifest import load_manifest
 from okdesk_source.mapping import (
     default_selected_for_statuses,
     description_from_issue,
+    html_to_plain,
     issue_link,
     iter_attachments,
     map_priorities_from_catalog,
     map_priority,
-    normalize_base_url,
-    priority_code,
-    sequential_id,
     status_id_and_label,
     summary_title,
 )
@@ -26,6 +24,7 @@ from okdesk_source.mapping import (
 logger = logging.getLogger(__name__)
 
 _MANIFEST = load_manifest()
+DEFAULT_BASE_URL = "https://pkz.okdesk.ru"
 
 
 @dataclass
@@ -43,6 +42,14 @@ class SourceFileMeta:
 
 
 @dataclass
+class SourceHistoryEntry:
+    date: str
+    user_name: str
+    status_label: str
+    comment: str
+
+
+@dataclass
 class SourceDraft:
     external_id: str
     number: str
@@ -50,6 +57,7 @@ class SourceDraft:
     priority: int
     links: list[tuple[str, str]] = field(default_factory=list)
     files: list[SourceFileMeta] = field(default_factory=list)
+    history: list[SourceHistoryEntry] = field(default_factory=list)
     source_label: str = ""
     source_status_id: str = ""
     source_status_label: str = ""
@@ -91,46 +99,32 @@ class Plugin:
         self.display_name = str(_MANIFEST.get("display_name", "Okdesk"))
         self.version = str(_MANIFEST.get("version", "0.0.0"))
         self.api_version = str(_MANIFEST.get("api_version", "1"))
-        self._base_url: str | None = None
+        self._token: str | None = None
         self._client: OkdeskClient | None = None
-        self._login: str | None = None
-        self._password: str | None = None
         self._priority_map: dict[str, int] = {}
 
-    def set_settings(self, values: dict[str, str]) -> None:
-        raw = (values or {}).get("base_url", "")
-        if not str(raw).strip():
-            raise SourceModuleError("Укажите URL")
-        try:
-            self._base_url = normalize_base_url(str(raw))
-        except ValueError as exc:
-            raise SourceModuleError(str(exc), cause=exc) from exc
-        self._client = OkdeskClient(self._base_url)
+    def configure(
+        self,
+        *,
+        login: str = "",
+        password: str = "",
+        auth_method: str = "password",
+    ) -> None:
+        if auth_method != "token":
+            raise SourceModuleError(
+                f"Модуль okdesk поддерживает только вход по токену, "
+                f"не «{auth_method}»"
+            )
+        token = str(password or "").strip()
+        if not token:
+            raise SourceModuleError("Укажите api-токен")
+        self._token = token
+        self._client = OkdeskClient(token, base_url=DEFAULT_BASE_URL)
         self._priority_map = {}
-
-    def configure(self, *, login: str, password: str) -> None:
-        if not self._base_url:
-            raise SourceModuleError("Укажите URL")
-        self._login = login
-        self._password = password
-        self._client = OkdeskClient(self._base_url)
-        self._priority_map = {}
-        try:
-            self._client.sign_in(login, password)
-        except OkdeskApiError as exc:
-            raise SourceModuleError(str(exc), cause=exc) from exc
 
     def _ensure(self) -> OkdeskClient:
-        if not self._base_url:
-            raise SourceModuleError("Укажите URL")
-        if self._client is None or not self._client.has_session:
-            if not self._login or self._password is None:
-                raise SourceModuleError("Модуль не сконфигурирован (логин/пароль)")
-            self._client = OkdeskClient(self._base_url)
-            try:
-                self._client.sign_in(self._login, self._password)
-            except OkdeskApiError as exc:
-                raise SourceModuleError(str(exc), cause=exc) from exc
+        if self._client is None:
+            raise SourceModuleError("Модуль не сконфигурирован (токен)")
         return self._client
 
     def list_statuses(self) -> list[SourceStatusOption]:
@@ -142,7 +136,7 @@ class Plugin:
         selected = default_selected_for_statuses(rows)
         options: list[SourceStatusOption] = []
         for row in rows:
-            code = str(row.get("code") or row.get("id") or "").strip()
+            code = str(row.get("code") or "").strip()
             if not code:
                 continue
             label = str(row.get("name") or code)
@@ -164,7 +158,7 @@ class Plugin:
         self._priority_map = map_priorities_from_catalog(rows)
         options: list[SourcePriorityOption] = []
         for row in rows:
-            code = str(row.get("code") or row.get("id") or "").strip()
+            code = str(row.get("code") or "").strip()
             if not code:
                 continue
             label = str(row.get("name") or code)
@@ -185,7 +179,7 @@ class Plugin:
                 logger.warning("list_priorities failed: %s", exc)
             else:
                 self._priority_map = map_priorities_from_catalog(rows)
-        code = priority_code(raw)
+        code = str(raw.get("code") or raw.get("id") or "").strip() if isinstance(raw, dict) else str(raw or "").strip()
         if code and code in self._priority_map:
             return self._priority_map[code]
         return map_priority(raw)
@@ -231,29 +225,45 @@ class Plugin:
         )
         return SourceListPage(items=items, page=page, has_more=has_more)
 
-    def _files_for_issue(
-        self, client: OkdeskClient, issue: dict[str, Any], issue_id: str
+    def _list_comments_safe(
+        self, client: OkdeskClient, issue_id: str
+    ) -> list[dict[str, Any]]:
+        try:
+            return client.list_comments(issue_id)
+        except OkdeskApiError as exc:
+            logger.warning("list_comments failed for %s: %s", issue_id, exc)
+            return []
+
+    def _files_from_issue_and_comments(
+        self,
+        issue: dict[str, Any],
+        comments: list[dict[str, Any]],
     ) -> list[SourceFileMeta]:
-        path_id = sequential_id(issue) or issue_id
-        extra_attachments: list[Any] = []
-        try:
-            extra_attachments.extend(client.list_attachments(path_id))
-        except OkdeskApiError as exc:
-            logger.warning("list_attachments failed for %s: %s", path_id, exc)
         comment_attachments: list[Any] = []
-        try:
-            for comment in client.list_comments(path_id):
-                comment_attachments.extend(
-                    comment.get("attachments") or comment.get("files") or []
-                )
-        except OkdeskApiError as exc:
-            logger.warning("list_comments failed for %s: %s", path_id, exc)
-        pairs = iter_attachments(
-            issue.get("attachments") or issue.get("files"),
-            extra_attachments,
-            comment_attachments,
-        )
+        for comment in comments:
+            comment_attachments.extend(comment.get("attachments") or [])
+        pairs = iter_attachments(issue.get("attachments"), comment_attachments)
         return [SourceFileMeta(file_id=fid, name=name) for fid, name in pairs]
+
+    def _history_from_comments(
+        self, comments: list[dict[str, Any]]
+    ) -> list[SourceHistoryEntry]:
+        entries: list[SourceHistoryEntry] = []
+        for comment in comments:
+            if not isinstance(comment, dict):
+                continue
+            author = comment.get("author")
+            author_name = author.get("name") if isinstance(author, dict) else ""
+            entries.append(
+                SourceHistoryEntry(
+                    date=str(comment.get("published_at") or ""),
+                    user_name=str(author_name or ""),
+                    status_label="",
+                    comment=html_to_plain(comment.get("content")),
+                )
+            )
+        entries.sort(key=lambda e: e.date, reverse=True)
+        return entries
 
     def get_item(self, external_id: str) -> SourceDraft:
         client = self._ensure()
@@ -263,17 +273,25 @@ class Plugin:
         except OkdeskApiError as exc:
             raise SourceModuleError(str(exc), cause=exc) from exc
         issue_id = str(issue.get("id") or external_id)
-        number = sequential_id(issue) or issue_id
         sid, slabel = status_id_and_label(issue)
-        files = self._files_for_issue(client, issue, issue_id)
-        description = description_from_issue(issue)
+        comments = self._list_comments_safe(client, issue_id)
+        files = self._files_from_issue_and_comments(issue, comments)
+        history = self._history_from_comments(comments)
+        logger.debug(
+            "get_item %s -> desc_len=%s files=%s history=%s",
+            issue_id,
+            len(description_from_issue(issue)),
+            len(files),
+            len(history),
+        )
         return SourceDraft(
             external_id=issue_id,
-            number=number,
-            description=description,
+            number=issue_id,
+            description=description_from_issue(issue),
             priority=self._mapped_priority(client, issue.get("priority")),
-            links=[issue_link(client.base_url, number)],
+            links=[issue_link(client.base_url, issue_id)],
             files=files,
+            history=history,
             source_label=self.display_name,
             source_status_id=sid,
             source_status_label=slabel,
@@ -294,8 +312,8 @@ class Plugin:
         except OkdeskApiError as exc:
             raise SourceModuleError(str(exc), cause=exc) from exc
         issue_id = str(issue.get("id") or external_id)
-        path_id = sequential_id(issue) or issue_id
-        files = self._files_for_issue(client, issue, issue_id)
+        comments = self._list_comments_safe(client, issue_id)
+        files = self._files_from_issue_and_comments(issue, comments)
         saved: list[str] = []
         for meta in files:
             if meta.name in existing:
@@ -304,7 +322,7 @@ class Plugin:
             if target.exists():
                 continue
             try:
-                data = client.download_attachment(path_id, meta.file_id)
+                data = client.download_attachment(issue_id, meta.file_id)
             except OkdeskApiError as exc:
                 logger.warning("download file %s failed: %s", meta.file_id, exc)
                 continue

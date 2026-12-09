@@ -1,6 +1,6 @@
 # Okdesk — Source module
 
-Optional Source module for TaskManager that reads Source items from a company Okdesk web cabinet (session login) and maps them to draft Task fields for Import / Refresh from source.
+Optional Source module for TaskManager that reads Source items from the company Okdesk account via REST API v1 (single `api_token`) and maps them to draft Task fields for Import / Refresh from source.
 
 ## Language
 
@@ -12,20 +12,16 @@ _Avoid_: integration, connector, TaskManager plugin host
 An Okdesk issue (`id` and related fields) before Import into TaskManager.
 _Avoid_: заявка, Task, ticket
 
-**Cabinet session** (сессия кабинета):
-In-memory cookies after SPA login: GET `{base_url}/users/sign_in`, GET `/web_api/layouts/auth` for `csrfToken`, POST `/web_api/sessions` with `{ user: { login, password, remember_me } }`. Not an official REST `api_token`. HTTP User-Agent is a browser Chrome string (QRATOR). Catalog/list/card use cabinet JSON:API (`/collections/issue_statuses`, `/collections/priorities`, `/entity_workspaces`, `/issues/view_types/tables`, `/issues/{id}`) — never `/api/v1/*` and never PATCH/DELETE `entity_workspaces` (saved filters).
-_Avoid_: JWT, api_token, REST key, Devise form POST `/users/sign_in`
-
-**Module setting** (настройка модуля):
-Non-secret `base_url` from `plugin.json` `settings`; the host stores it in SQLite and calls `set_settings` before `configure`.
-_Avoid_: credentials, host-wide Settings
+**API token** (токен):
+The account-scoped secret passed as the `?api_token=<token>` query parameter (never a header). It lives in `acces_key/key.txt` (cp1251) and is stored encrypted in TaskManager's `password_ciphertext` slot with an empty `login`. TLS certificate verification is disabled (`CERT_NONE`); the User-Agent is a browser Chrome string. All data goes through REST v1 (`/api/v1/issues/list`, `/issues/{id}`, `/issues/{id}/comments`, `/issues/statuses/`, `/issues/priorities/`, `/issues/{id}/attachments/{id}`) — never the web cabinet SPA (`/users/sign_in`, `/web_api/*`).
+_Avoid_: cabinet session, login/password, CSRF, `set_settings`
 
 **Credentials** (учётные данные):
-Login and password for this Source module. Live cabinet values do not belong in this repository or its tests.
-_Avoid_: API token as the field name, real company host, real login, real issue or workspace ids in git
+The api token for this Source module. Live token values do not belong in this repository or its tests.
+_Avoid_: real company token, real issue or attachment ids in git
 
 **Draft fields**:
-Mapped snapshot for TaskManager: `external_id` = JSON:API issue id; Number = `sequentialId` when present; Description = title + body without comments; Priority from catalog `position` (first → 10, last → 0); Source status id = status code; link name `Okdesk`, URL `/issues/{sequentialId}`. Comment and deadline are out of scope.
+Mapped snapshot for TaskManager: `external_id` = issue `id`; `number` = same `id`; Description = title + HTML-cleaned `description` (comments not merged); Priority from the `/issues/priorities/` catalog `position` (first → 10, last → 0); Source status id = status `code`; link name `Okdesk`, URL `/issues/{id}`; History from `/issues/{id}/comments` (author, `published_at`, HTML-cleaned `content`). Comment field on the Task is out of scope.
 _Avoid_: Task, Project, Archive, Workflow status
 
 **Host contract**:

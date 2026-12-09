@@ -1,8 +1,10 @@
-"""Map Okdesk cabinet fields → TaskManager draft values."""
+"""Map Okdesk API v1 fields → TaskManager draft values."""
 
 from __future__ import annotations
 
+import html as _html
 import logging
+import re
 from typing import Any
 from urllib.parse import urlparse
 
@@ -79,23 +81,41 @@ def priority_code(raw: Any) -> str:
     return str(raw or "").strip()
 
 
-def sequential_id(issue: dict[str, Any]) -> str | None:
-    raw = issue.get("sequentialId")
-    if raw is None:
-        raw = issue.get("sequential_id")
-    if raw is None:
-        return None
-    text = str(raw).strip()
-    return text or None
-
-
 def issue_link(base_url: str, issue_id: str | int) -> tuple[str, str]:
     return SOURCE_LINK_NAME, f"{base_url.rstrip('/')}/issues/{issue_id}"
 
 
+_BR_RE = re.compile(r"<br\s*/?>", re.I)
+_BLOCK_RE = re.compile(r"</(p|div|li|tr|h[1-6]|section|article|table|ul|ol)>", re.I)
+_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def html_to_plain(value: Any) -> str:
+    """Best-effort HTML → plain text with line breaks (no external deps)."""
+    if not value:
+        return ""
+    text = str(value)
+    text = _BR_RE.sub("\n", text)
+    text = _BLOCK_RE.sub("\n\n", text)
+    text = _TAG_RE.sub("", text)
+    text = _html.unescape(text)
+    out: list[str] = []
+    blank = 0
+    for line in text.split("\n"):
+        stripped = line.strip()
+        if not stripped:
+            blank += 1
+            if blank > 1:
+                continue
+        else:
+            blank = 0
+        out.append(line.rstrip())
+    return "\n".join(out).strip()
+
+
 def description_from_issue(issue: dict[str, Any]) -> str:
-    title = str(issue.get("title") or issue.get("subject") or "").strip()
-    body = str(issue.get("description") or issue.get("body") or "").strip()
+    title = str(issue.get("title") or "").strip()
+    body = html_to_plain(issue.get("description"))
     if title and body:
         return f"{title}\n\n{body}"
     return title or body

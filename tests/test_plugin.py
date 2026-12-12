@@ -220,7 +220,7 @@ def test_list_issues_passes_page_and_status_filters():
     assert "status_codes[]=closed" in list_url.replace("%5B", "[").replace("%5D", "]")
 
 
-def test_throttle_waits_one_second_across_three_requests():
+def test_throttle_waits_200ms_across_three_requests():
     clock = _Clock()
     client = _client(clock)
     calls: list[str] = []
@@ -231,7 +231,7 @@ def test_throttle_waits_one_second_across_three_requests():
     assert len(clock.sleeps) == 2
     assert clock.sleeps[0] == pytest.approx(MIN_INTERVAL_SEC)
     assert clock.sleeps[1] == pytest.approx(MIN_INTERVAL_SEC)
-    assert MIN_INTERVAL_SEC == 1.0
+    assert MIN_INTERVAL_SEC == 0.2
 
 
 def test_network_error_retries_once_with_short_timeout():

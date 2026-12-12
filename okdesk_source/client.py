@@ -1,8 +1,7 @@
 """Okdesk REST API v1 client (stdlib urllib only — safe for frozen TaskManager host).
 
 Auth is the api_token query parameter (never a header). All requests to the
-account share one sequential throttle: min 1 second apart (1 req/s), matching
-the rate-limit constraint agreed for this account.
+account share one sequential throttle: min 200 ms apart (5 req/s).
 """
 
 from __future__ import annotations
@@ -24,7 +23,7 @@ from okdesk_source.mapping import normalize_base_url
 
 logger = logging.getLogger(__name__)
 
-MIN_INTERVAL_SEC = 1.0
+MIN_INTERVAL_SEC = 0.2
 SOCKET_TIMEOUT_SEC = 15
 NETWORK_ATTEMPTS = 2  # the first try plus one retry
 PAGE_SIZE = 50

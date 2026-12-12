@@ -234,6 +234,26 @@ def test_throttle_waits_one_second_across_three_requests():
     assert MIN_INTERVAL_SEC == 1.0
 
 
+def test_network_error_retries_once_with_short_timeout():
+    import urllib.error
+
+    from okdesk_source import client as client_mod
+    from okdesk_source.client import SOCKET_TIMEOUT_SEC
+
+    client = _client()
+    calls: list[float] = []
+
+    def fake_open(req, *, timeout, context, gate):
+        calls.append(timeout)
+        raise urllib.error.URLError("timed out")
+
+    with patch.object(client_mod, "open_request", side_effect=fake_open):
+        with pytest.raises(OkdeskApiError, match="timed out"):
+            client.list_statuses()
+    assert calls == [SOCKET_TIMEOUT_SEC, SOCKET_TIMEOUT_SEC]
+    assert SOCKET_TIMEOUT_SEC == 15
+
+
 def test_429_retries_once_then_errors():
     clock = _Clock()
     client = _client(clock)
@@ -328,6 +348,57 @@ def test_get_item_maps_fields_and_history():
     assert entry.user_name == "Иванов Виталий"
     assert entry.comment == "Комментарий инженера"
     assert entry.date == "2018-12-24T14:38:43.442+03:00"
+
+
+def test_history_names_attachment_and_inline_images_without_okdesk_url():
+    from okdesk_source.mapping import comment_history_and_inline_images
+
+    text, inline = comment_history_and_inline_images(
+        '<p>Смотри</p><img src="https://static.okdesk.ru/shot.png?token=short">',
+        [{"id": 9, "attachment_file_name": "photo.jpg"}, {"id": 10, "attachment_file_name": "note.txt"}],
+    )
+    assert "Смотри" in text
+    assert "![photo.jpg](photo.jpg)" in text
+    assert "![shot.png](shot.png)" in text
+    assert "note.txt" not in text
+    assert "okdesk.ru" not in text
+    assert "token=" not in text
+    assert inline == [("https://static.okdesk.ru/shot.png?token=short", "shot.png")]
+
+
+def test_download_saves_inline_image_under_history_name(tmp_path: Path):
+    plugin = _configured_plugin()
+    issue = {
+        "id": 1,
+        "title": "t",
+        "description": "d",
+        "priority": {"code": "low"},
+        "attachments": [],
+    }
+    comments = [
+        {
+            "id": 1,
+            "content": '<p>Смотри</p><img src="https://static.okdesk.ru/shot.png?token=short">',
+            "published_at": "2020-01-01T00:00:00.000+03:00",
+            "author": {"name": "Иванов"},
+            "attachments": [{"id": 3, "attachment_file_name": "photo.jpg"}],
+        }
+    ]
+    with (
+        patch.object(plugin._client, "get_issue", return_value=issue),
+        patch.object(plugin._client, "list_comments", return_value=comments),
+        patch.object(plugin._client, "download_attachment", return_value=b"PHOTO") as attachment,
+        patch.object(plugin._client, "download_url", return_value=b"PNG") as inline,
+    ):
+        saved = plugin.download_files("1", str(tmp_path))
+        draft_comments = plugin._history_from_comments(comments)
+    assert saved == ["photo.jpg", "shot.png"]
+    assert (tmp_path / "photo.jpg").read_bytes() == b"PHOTO"
+    assert (tmp_path / "shot.png").read_bytes() == b"PNG"
+    inline.assert_called_once_with("https://static.okdesk.ru/shot.png?token=short")
+    assert "![shot.png](shot.png)" in draft_comments[0].comment
+    assert "token=" not in draft_comments[0].comment
+    assert attachment.called
 
 
 def test_download_skips_existing(tmp_path: Path):

@@ -6,13 +6,14 @@ import logging
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urljoin
 
 from okdesk_source.client import PAGE_SIZE, OkdeskApiError, OkdeskClient
 from okdesk_source.manifest import load_manifest
 from okdesk_source.mapping import (
+    comment_history_and_inline_images,
     default_selected_for_statuses,
     description_from_issue,
-    html_to_plain,
     issue_link,
     iter_attachments,
     map_priorities_from_catalog,
@@ -245,6 +246,10 @@ class Plugin:
         pairs = iter_attachments(issue.get("attachments"), comment_attachments)
         return [SourceFileMeta(file_id=fid, name=name) for fid, name in pairs]
 
+    def abort(self) -> None:
+        if self._client is not None:
+            self._client.abort()
+
     def _history_from_comments(
         self, comments: list[dict[str, Any]]
     ) -> list[SourceHistoryEntry]:
@@ -254,12 +259,15 @@ class Plugin:
                 continue
             author = comment.get("author")
             author_name = author.get("name") if isinstance(author, dict) else ""
+            text, _inline = comment_history_and_inline_images(
+                comment.get("content"), comment.get("attachments")
+            )
             entries.append(
                 SourceHistoryEntry(
                     date=str(comment.get("published_at") or ""),
                     user_name=str(author_name or ""),
                     status_label="",
-                    comment=html_to_plain(comment.get("content")),
+                    comment=text,
                 )
             )
         entries.sort(key=lambda e: e.date, reverse=True)
@@ -329,5 +337,32 @@ class Plugin:
             target.write_bytes(data)
             saved.append(meta.name)
             existing.add(meta.name)
+        for src, name in self._inline_image_jobs(comments):
+            if name in existing or (dest / name).exists():
+                continue
+            url = src if src.startswith(("http://", "https://")) else urljoin(
+                f"{client.base_url}/", src
+            )
+            try:
+                data = client.download_url(url)
+            except OkdeskApiError as exc:
+                logger.warning("download inline image %s failed: %s", name, exc)
+                continue
+            (dest / name).write_bytes(data)
+            saved.append(name)
+            existing.add(name)
         logger.debug("download_files %s -> saved=%s", external_id, saved)
         return saved
+
+    def _inline_image_jobs(
+        self, comments: list[dict[str, Any]]
+    ) -> list[tuple[str, str]]:
+        jobs: list[tuple[str, str]] = []
+        for comment in comments:
+            if not isinstance(comment, dict):
+                continue
+            _text, inline = comment_history_and_inline_images(
+                comment.get("content"), comment.get("attachments")
+            )
+            jobs.extend(inline)
+        return jobs

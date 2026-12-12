@@ -8,9 +8,12 @@ the rate-limit constraint agreed for this account.
 from __future__ import annotations
 
 import email.utils
+import http.client
 import json
 import logging
+import socket
 import ssl
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -22,6 +25,8 @@ from okdesk_source.mapping import normalize_base_url
 logger = logging.getLogger(__name__)
 
 MIN_INTERVAL_SEC = 1.0
+SOCKET_TIMEOUT_SEC = 15
+NETWORK_ATTEMPTS = 2  # the first try plus one retry
 PAGE_SIZE = 50
 MAX_PAGES = 200
 BROWSER_USER_AGENT = (
@@ -38,6 +43,125 @@ class OkdeskApiError(Exception):
     def __init__(self, message: str, *, status: int | None = None) -> None:
         super().__init__(message)
         self.status = status
+        self.cancelled = False
+
+
+class OkdeskCancelled(OkdeskApiError):
+    def __init__(self) -> None:
+        super().__init__("Запрос отменён")
+        self.cancelled = True
+
+
+class _SocketGate:
+    """Closes the socket of the request that is in flight."""
+
+    def __init__(self) -> None:
+        self.aborted = False
+        self._sock: socket.socket | None = None
+        self._lock = threading.Lock()
+
+    def reset(self) -> None:
+        with self._lock:
+            self.aborted = False
+            self._sock = None
+
+    def adopt(self, sock: socket.socket | None) -> None:
+        with self._lock:
+            self._sock = sock
+            aborted = self.aborted
+        if aborted and sock is not None:
+            _close_socket(sock)
+
+    def abort(self) -> None:
+        with self._lock:
+            self.aborted = True
+            sock = self._sock
+        if sock is not None:
+            _close_socket(sock)
+
+
+def _close_socket(sock: socket.socket) -> None:
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+    try:
+        sock.close()
+    except OSError:
+        pass
+
+
+class _TrackingHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, *args: Any, gate: _SocketGate, **kwargs: Any) -> None:
+        self._gate = gate
+        super().__init__(*args, **kwargs)
+
+    def connect(self) -> None:
+        if self._gate.aborted:
+            raise OSError("cancelled")
+        http.client.HTTPConnection.connect(self)
+        self._gate.adopt(self.sock)
+        if self._gate.aborted:
+            raise OSError("cancelled")
+        hostname = self._tunnel_host or self.host
+        self.sock = self._context.wrap_socket(self.sock, server_hostname=hostname)
+        self._gate.adopt(self.sock)
+
+
+class _TrackingHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, *args: Any, gate: _SocketGate, **kwargs: Any) -> None:
+        self._gate = gate
+        super().__init__(*args, **kwargs)
+
+    def connect(self) -> None:
+        if self._gate.aborted:
+            raise OSError("cancelled")
+        super().connect()
+        self._gate.adopt(self.sock)
+
+
+class _TrackingHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, gate: _SocketGate, context: ssl.SSLContext) -> None:
+        super().__init__(context=context)
+        self._gate = gate
+
+    def https_open(self, req: urllib.request.Request):  # type: ignore[no-untyped-def]
+        gate = self._gate
+        context = self._context
+
+        def factory(host, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, **kwargs):  # type: ignore[no-untyped-def]
+            kwargs["context"] = context
+            return _TrackingHTTPSConnection(host, timeout=timeout, gate=gate, **kwargs)
+
+        return self.do_open(factory, req)
+
+
+class _TrackingHTTPHandler(urllib.request.HTTPHandler):
+    def __init__(self, gate: _SocketGate) -> None:
+        super().__init__()
+        self._gate = gate
+
+    def http_open(self, req: urllib.request.Request):  # type: ignore[no-untyped-def]
+        gate = self._gate
+
+        def factory(host, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, **kwargs):  # type: ignore[no-untyped-def]
+            return _TrackingHTTPConnection(host, timeout=timeout, gate=gate, **kwargs)
+
+        return self.do_open(factory, req)
+
+
+def open_request(
+    req: urllib.request.Request,
+    *,
+    timeout: float,
+    context: ssl.SSLContext,
+    gate: _SocketGate,
+):
+    opener = urllib.request.build_opener(
+        _TrackingHTTPHandler(gate),
+        _TrackingHTTPSHandler(gate, context),
+    )
+    return opener.open(req, timeout=timeout)
 
 
 def parse_retry_after(header: str | None, *, fallback: float = 1.0) -> float:
@@ -77,6 +201,7 @@ class OkdeskClient:
         self._ctx = ssl.create_default_context()
         self._ctx.check_hostname = False
         self._ctx.verify_mode = ssl.CERT_NONE
+        self._gate = _SocketGate()
 
     # --- public catalog / data methods ---
 
@@ -127,6 +252,13 @@ class OkdeskClient:
             raise OkdeskApiError(f"Нет attachment_url в {path}")
         return self._request_bytes("GET", str(url))
 
+    def download_url(self, url: str) -> bytes:
+        return self._request_bytes("GET", url)
+
+    def abort(self) -> None:
+        """Close the socket of the current request."""
+        self._gate.abort()
+
     # --- HTTP plumbing ---
 
     def _throttle(self) -> None:
@@ -160,6 +292,7 @@ class OkdeskClient:
     ) -> tuple[int, dict[str, str], bytes]:
         method_u = method.upper()
         req = urllib.request.Request(url, headers=self._headers(), method=method_u)
+        self._gate.reset()
         self._throttle()
         status, hdrs, raw = self._do_http(req)
         if status == 429:
@@ -183,10 +316,15 @@ class OkdeskClient:
         self, req: urllib.request.Request
     ) -> tuple[int, dict[str, str], bytes]:
         last_exc: Exception | None = None
-        for attempt in range(3):
+        for attempt in range(NETWORK_ATTEMPTS):
+            if self._gate.aborted:
+                raise OkdeskCancelled()
             try:
-                with urllib.request.urlopen(
-                    req, timeout=60, context=self._ctx
+                with open_request(
+                    req,
+                    timeout=SOCKET_TIMEOUT_SEC,
+                    context=self._ctx,
+                    gate=self._gate,
                 ) as resp:
                     raw = resp.read()
                     headers = {str(k): str(v) for k, v in resp.headers.items()}
@@ -198,9 +336,13 @@ class OkdeskClient:
                     for k, v in (exc.headers.items() if exc.headers else [])
                 }
                 return int(exc.code), headers, raw
-            except urllib.error.URLError as exc:
+            except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
+                if self._gate.aborted:
+                    raise OkdeskCancelled() from exc
+                if not isinstance(exc, urllib.error.URLError):
+                    exc = urllib.error.URLError(exc)
                 last_exc = exc
-                if attempt < 2:
+                if attempt + 1 < NETWORK_ATTEMPTS:
                     logger.debug("network error, retry: %s", exc)
                     self._sleep(1.0)
         reason = getattr(last_exc, "reason", None) or "недоступна"

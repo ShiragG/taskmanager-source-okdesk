@@ -1,7 +1,7 @@
 {
   "id": "okdesk",
   "display_name": "Okdesk",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "api_version": "1",
   "entry": "okdesk_source.plugin:Plugin",
   "auth": ["token"],

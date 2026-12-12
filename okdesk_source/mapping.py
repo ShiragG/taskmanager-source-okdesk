@@ -5,8 +5,9 @@ from __future__ import annotations
 import html as _html
 import logging
 import re
+from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 logger = logging.getLogger(__name__)
 
@@ -111,6 +112,89 @@ def html_to_plain(value: Any) -> str:
             blank = 0
         out.append(line.rstrip())
     return "\n".join(out).strip()
+
+
+_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
+_IMG_TAG_RE = re.compile(r"<img\b[^>]*>", re.IGNORECASE)
+_SRC_ATTR_RE = re.compile(
+    r"""\bsrc\s*=\s*(['"])(.*?)\1""",
+    re.IGNORECASE,
+)
+
+
+def is_image_filename(name: str) -> bool:
+    return Path(name).suffix.lower() in _IMAGE_SUFFIXES
+
+
+def sanitize_filename(name: str) -> str:
+    text = str(name or "").replace("\\", "/").split("/")[-1].strip()
+    text = re.sub(r"[\x00-\x1f]", "", text)
+    if text in {"", ".", ".."}:
+        return ""
+    return text
+
+
+def _unique_filename(name: str, used: set[str]) -> str:
+    if name not in used:
+        used.add(name)
+        return name
+    stem = Path(name).stem
+    suffix = Path(name).suffix
+    number = 2
+    while True:
+        candidate = f"{stem}-{number}{suffix}"
+        if candidate not in used:
+            used.add(candidate)
+            return candidate
+        number += 1
+
+
+def inline_image_filename(src: str, used: set[str]) -> str:
+    """Stable file name for an <img> source. The Okdesk URL itself is not kept."""
+    raw = src.strip()
+    path = urlparse(raw).path if "://" in raw else raw
+    base = sanitize_filename(unquote(path.split("?", 1)[0]))
+    if not base:
+        base = "image.png"
+    elif not is_image_filename(base):
+        base = "image.png" if "." in base else f"{base}.png"
+    return _unique_filename(base, used)
+
+
+def comment_history_and_inline_images(
+    content: Any, attachments: Any
+) -> tuple[str, list[tuple[str, str]]]:
+    """History text, and inline pictures as (source url, saved file name).
+
+    Attachment pictures are named in the markdown. Their bytes still come
+    from the attachment download. Inline pictures are downloaded later under
+    the same saved name; the short-lived Okdesk address is not stored.
+    """
+    used: set[str] = set()
+    image_names: list[str] = []
+    for _file_id, name in iter_attachments(attachments):
+        safe = sanitize_filename(name)
+        if not safe or not is_image_filename(safe):
+            continue
+        image_names.append(_unique_filename(safe, used))
+    inline: list[tuple[str, str]] = []
+    html = "" if content is None else str(content)
+
+    def strip_img(match: re.Match[str]) -> str:
+        src_match = _SRC_ATTR_RE.search(match.group(0))
+        src = src_match.group(2).strip() if src_match else ""
+        if not src or src.lower().startswith(("data:", "javascript:")):
+            return ""
+        name = inline_image_filename(src, used)
+        image_names.append(name)
+        inline.append((src, name))
+        return ""
+
+    text = html_to_plain(_IMG_TAG_RE.sub(strip_img, html))
+    lines = [f"![{name}]({name})" for name in image_names]
+    if lines:
+        text = f"{text}\n\n" + "\n".join(lines) if text else "\n".join(lines)
+    return text, inline
 
 
 def description_from_issue(issue: dict[str, Any]) -> str:

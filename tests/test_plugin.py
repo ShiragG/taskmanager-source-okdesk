@@ -9,6 +9,7 @@ import pytest
 from okdesk_source.client import (
     MIN_INTERVAL_SEC,
     OkdeskApiError,
+    OkdeskCancelled,
     OkdeskClient,
 )
 from okdesk_source.manifest import module_version
@@ -399,6 +400,62 @@ def test_download_saves_inline_image_under_history_name(tmp_path: Path):
     assert "![shot.png](shot.png)" in draft_comments[0].comment
     assert "token=" not in draft_comments[0].comment
     assert attachment.called
+
+
+def test_history_snapshot_saves_inline_image_not_attachment(tmp_path: Path):
+    plugin = _configured_plugin()
+    comments = [
+        {
+            "id": 1,
+            "content": '<p>Смотри</p><img src="https://static.okdesk.ru/shot.png?token=short">',
+            "published_at": "2020-01-01T00:00:00.000+03:00",
+            "author": {"name": "Иванов"},
+            "attachments": [{"id": 3, "attachment_file_name": "photo.jpg"}],
+        }
+    ]
+    with (
+        patch.object(plugin._client, "list_comments", return_value=comments),
+        patch.object(plugin._client, "download_attachment") as attachment,
+        patch.object(plugin._client, "download_url", return_value=b"PNG") as inline,
+    ):
+        saved = plugin.download_history_images("1", str(tmp_path))
+    assert saved == ["shot.png"]
+    assert (tmp_path / "shot.png").read_bytes() == b"PNG"
+    assert not (tmp_path / "photo.jpg").exists()
+    inline.assert_called_once_with("https://static.okdesk.ru/shot.png?token=short")
+    attachment.assert_not_called()
+
+
+def test_history_snapshot_skips_an_image_already_in_the_folder(tmp_path: Path):
+    plugin = _configured_plugin()
+    (tmp_path / "shot.png").write_bytes(b"OLD")
+    comments = [
+        {
+            "content": '<img src="https://static.okdesk.ru/shot.png?token=short">',
+            "author": {"name": "Иванов"},
+        }
+    ]
+    with (
+        patch.object(plugin._client, "list_comments", return_value=comments),
+        patch.object(plugin._client, "download_url") as inline,
+    ):
+        saved = plugin.download_history_images(
+            "1", str(tmp_path), existing_names=["shot.png"]
+        )
+    assert saved == []
+    assert (tmp_path / "shot.png").read_bytes() == b"OLD"
+    inline.assert_not_called()
+
+
+def test_history_snapshot_reports_cancel(tmp_path: Path):
+    plugin = _configured_plugin()
+    with (
+        patch.object(plugin._client, "list_comments", side_effect=OkdeskCancelled()),
+        pytest.raises(SourceModuleError) as caught,
+    ):
+        plugin.download_history_images("1", str(tmp_path))
+    assert caught.value.cause is not None
+    assert caught.value.cause.cancelled is True
 
 
 def test_download_skips_existing(tmp_path: Path):

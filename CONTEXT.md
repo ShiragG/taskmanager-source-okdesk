@@ -21,7 +21,7 @@ The api token for this Source module. Live token values do not belong in this re
 _Avoid_: real company token, real issue or attachment ids in git
 
 **Draft fields**:
-Mapped snapshot for TaskManager: `external_id` = issue `id`; `number` = same `id`; Description = title + HTML-cleaned `description` (comments not merged); Priority from the `/issues/priorities/` catalog `position` (first → 10, last → 0); Source status id = status `code`; link name `Okdesk`, URL `/issues/{id}`; History from `/issues/{id}/comments` (author, `published_at`, HTML-cleaned `content`). Comment field on the Task is out of scope.
+Mapped snapshot for TaskManager: `external_id` = issue `id`; `number` = same `id`; Description = title + HTML-cleaned `description` (comments not merged); Priority from the `/issues/priorities/` catalog `position` (first → 10, last → 0); Source status id = status `code`; link name `Okdesk`, URL `/issues/{id}`; History from `/issues/{id}/comments` (author, `published_at`, HTML-cleaned `content`). A picture in a comment is a file in the source files folder and is fetched with that snapshot. Comment field on the Task is out of scope.
 _Avoid_: Task, Project, Archive, Workflow status
 
 **Host contract**:

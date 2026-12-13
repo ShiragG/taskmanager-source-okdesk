@@ -226,12 +226,17 @@ class Plugin:
         )
         return SourceListPage(items=items, page=page, has_more=has_more)
 
+    def _reraise_cancelled(self, exc: OkdeskApiError) -> None:
+        if getattr(exc, "cancelled", False):
+            raise SourceModuleError(str(exc), cause=exc) from exc
+
     def _list_comments_safe(
         self, client: OkdeskClient, issue_id: str
     ) -> list[dict[str, Any]]:
         try:
             return client.list_comments(issue_id)
         except OkdeskApiError as exc:
+            self._reraise_cancelled(exc)
             logger.warning("list_comments failed for %s: %s", issue_id, exc)
             return []
 
@@ -332,11 +337,45 @@ class Plugin:
             try:
                 data = client.download_attachment(issue_id, meta.file_id)
             except OkdeskApiError as exc:
+                self._reraise_cancelled(exc)
                 logger.warning("download file %s failed: %s", meta.file_id, exc)
                 continue
             target.write_bytes(data)
             saved.append(meta.name)
             existing.add(meta.name)
+        saved.extend(self._save_inline_images(client, comments, dest, existing))
+        logger.debug("download_files %s -> saved=%s", external_id, saved)
+        return saved
+
+    def download_history_images(
+        self,
+        external_id: str,
+        dest_dir: str,
+        existing_names: list[str] | None = None,
+    ) -> list[str]:
+        """Save comment pictures into the source files folder.
+
+        Called with the history snapshot. Attachment files stay on
+        ``download_files``.
+        """
+        client = self._ensure()
+        dest = Path(dest_dir)
+        dest.mkdir(parents=True, exist_ok=True)
+        comments = self._list_comments_safe(client, str(external_id).strip())
+        saved = self._save_inline_images(
+            client, comments, dest, set(existing_names or [])
+        )
+        logger.debug("download_history_images %s -> saved=%s", external_id, saved)
+        return saved
+
+    def _save_inline_images(
+        self,
+        client: OkdeskClient,
+        comments: list[dict[str, Any]],
+        dest: Path,
+        existing: set[str],
+    ) -> list[str]:
+        saved: list[str] = []
         for src, name in self._inline_image_jobs(comments):
             if name in existing or (dest / name).exists():
                 continue
@@ -346,12 +385,12 @@ class Plugin:
             try:
                 data = client.download_url(url)
             except OkdeskApiError as exc:
+                self._reraise_cancelled(exc)
                 logger.warning("download inline image %s failed: %s", name, exc)
                 continue
             (dest / name).write_bytes(data)
             saved.append(name)
             existing.add(name)
-        logger.debug("download_files %s -> saved=%s", external_id, saved)
         return saved
 
     def _inline_image_jobs(

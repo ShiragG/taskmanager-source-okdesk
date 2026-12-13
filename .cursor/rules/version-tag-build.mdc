@@ -11,8 +11,15 @@ alwaysApply: true
 - Только исправление: patch (`0.4.0` → `0.4.1`).
 - И то и другое: minor, патч сбрасывается.
 
-После коммита с этой версией создай локальный тег `vX.Y.Z` и отправь его в удалённый репозиторий вместе с веткой (`git push origin HEAD` и `git push origin vX.Y.Z`).
+После коммита с этой версией всегда делай три вещи вместе: создай локальный тег `vX.Y.Z`, отправь ветку и тег, и выложи релиз той же версии с архивом. Релиз без тега или тег без релиза не оставляй.
 
-Собери архив, как в README: `python scripts/build_zip.py`. Готовый файл — `dist/taskmanager-source-okdesk.zip`.
+```bash
+python scripts/build_zip.py
+git push origin HEAD
+git push origin vX.Y.Z
+gh release create "vX.Y.Z" dist/taskmanager-source-okdesk.zip --title "vX.Y.Z" --notes "vX.Y.Z"
+```
+
+Тег и релиз — одна и та же версия из `plugin.json`. В релиз загружается `dist/taskmanager-source-okdesk.zip`: обновление в TaskManager скачивает именно этот файл. Если тег уже есть на удалённом репозитории, `gh release create` вешает релиз на него и всё равно загружает архив.
 
 В ответе пользователю в конце работы напиши версию, до которой поднято.

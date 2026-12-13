@@ -280,17 +280,19 @@ class OkdeskClient:
             url = f"{url}?{urllib.parse.urlencode(qs)}"
         return url
 
-    def _headers(self) -> dict[str, str]:
+    def _headers(self, accept: str) -> dict[str, str]:
         return {
             "User-Agent": _user_agent(),
-            "Accept": "application/json",
+            "Accept": accept,
         }
 
     def _do_request(
-        self, method: str, url: str
+        self, method: str, url: str, *, accept: str
     ) -> tuple[int, dict[str, str], bytes]:
         method_u = method.upper()
-        req = urllib.request.Request(url, headers=self._headers(), method=method_u)
+        req = urllib.request.Request(
+            url, headers=self._headers(accept), method=method_u
+        )
         self._gate.reset()
         self._throttle()
         status, hdrs, raw = self._do_http(req)
@@ -300,7 +302,9 @@ class OkdeskClient:
             logger.debug("HTTP 429 — sleep %s then retry once", delay)
             self._sleep(delay)
             self._throttle()
-            req2 = urllib.request.Request(url, headers=self._headers(), method=method_u)
+            req2 = urllib.request.Request(
+                url, headers=self._headers(accept), method=method_u
+            )
             status, hdrs, raw = self._do_http(req2)
             if status == 429:
                 raise OkdeskApiError(
@@ -355,7 +359,9 @@ class OkdeskClient:
         params: list[tuple[str, str]] | None = None,
     ) -> Any:
         url = self._build_url(path, params)
-        status, _headers, raw = self._do_request(method, url)
+        status, _headers, raw = self._do_request(
+            method, url, accept="application/json"
+        )
         if status >= 400:
             detail = raw.decode("utf-8", errors="replace")[:400]
             raise OkdeskApiError(
@@ -369,7 +375,7 @@ class OkdeskClient:
             raise OkdeskApiError(f"Не JSON от {path}") from exc
 
     def _request_bytes(self, method: str, url: str) -> bytes:
-        status, _headers, raw = self._do_request(method, url)
+        status, _headers, raw = self._do_request(method, url, accept="*/*")
         if status >= 400:
             raise OkdeskApiError(f"Okdesk HTTP {status}", status=status)
         return raw

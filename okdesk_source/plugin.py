@@ -259,13 +259,14 @@ class Plugin:
         self, comments: list[dict[str, Any]]
     ) -> list[SourceHistoryEntry]:
         entries: list[SourceHistoryEntry] = []
+        used: set[str] = set()
         for comment in comments:
             if not isinstance(comment, dict):
                 continue
             author = comment.get("author")
             author_name = author.get("name") if isinstance(author, dict) else ""
-            text, _inline = comment_history_and_inline_images(
-                comment.get("content"), comment.get("attachments")
+            text, _inline, _files = comment_history_and_inline_images(
+                comment.get("content"), comment.get("attachments"), used
             )
             entries.append(
                 SourceHistoryEntry(
@@ -353,20 +354,79 @@ class Plugin:
         dest_dir: str,
         existing_names: list[str] | None = None,
     ) -> list[str]:
-        """Save comment pictures into the source files folder.
+        """Save pictures and other files that belong to a comment.
 
-        Called with the history snapshot. Attachment files stay on
-        ``download_files``.
+        Called with the history snapshot. An issue file that is not attached
+        to a comment stays on ``download_files``.
         """
         client = self._ensure()
         dest = Path(dest_dir)
         dest.mkdir(parents=True, exist_ok=True)
-        comments = self._list_comments_safe(client, str(external_id).strip())
-        saved = self._save_inline_images(
-            client, comments, dest, set(existing_names or [])
+        issue_id = str(external_id).strip()
+        comments = self._list_comments_safe(client, issue_id)
+        saved = self._save_comment_files(
+            client, issue_id, comments, dest, set(existing_names or [])
         )
         logger.debug("download_history_images %s -> saved=%s", external_id, saved)
         return saved
+
+    def _save_comment_files(
+        self,
+        client: OkdeskClient,
+        issue_id: str,
+        comments: list[dict[str, Any]],
+        dest: Path,
+        existing: set[str],
+    ) -> list[str]:
+        saved: list[str] = []
+        used: set[str] = set()
+        for comment in comments:
+            if not isinstance(comment, dict):
+                continue
+            _text, inline, files = comment_history_and_inline_images(
+                comment.get("content"), comment.get("attachments"), used
+            )
+            for src, name in inline:
+                if self._save_inline_image(client, src, name, dest, existing):
+                    saved.append(name)
+            for file_id, name in files:
+                if name in existing or (dest / name).exists():
+                    continue
+                try:
+                    data = client.download_attachment(issue_id, file_id)
+                except OkdeskApiError as exc:
+                    self._reraise_cancelled(exc)
+                    logger.warning(
+                        "download comment file %s failed: %s", file_id, exc
+                    )
+                    continue
+                (dest / name).write_bytes(data)
+                saved.append(name)
+                existing.add(name)
+        return saved
+
+    def _save_inline_image(
+        self,
+        client: OkdeskClient,
+        src: str,
+        name: str,
+        dest: Path,
+        existing: set[str],
+    ) -> bool:
+        if name in existing or (dest / name).exists():
+            return False
+        url = src if src.startswith(("http://", "https://")) else urljoin(
+            f"{client.base_url}/", src
+        )
+        try:
+            data = client.download_url(url)
+        except OkdeskApiError as exc:
+            self._reraise_cancelled(exc)
+            logger.warning("download inline image %s failed: %s", name, exc)
+            return False
+        (dest / name).write_bytes(data)
+        existing.add(name)
+        return True
 
     def _save_inline_images(
         self,
@@ -377,31 +437,20 @@ class Plugin:
     ) -> list[str]:
         saved: list[str] = []
         for src, name in self._inline_image_jobs(comments):
-            if name in existing or (dest / name).exists():
-                continue
-            url = src if src.startswith(("http://", "https://")) else urljoin(
-                f"{client.base_url}/", src
-            )
-            try:
-                data = client.download_url(url)
-            except OkdeskApiError as exc:
-                self._reraise_cancelled(exc)
-                logger.warning("download inline image %s failed: %s", name, exc)
-                continue
-            (dest / name).write_bytes(data)
-            saved.append(name)
-            existing.add(name)
+            if self._save_inline_image(client, src, name, dest, existing):
+                saved.append(name)
         return saved
 
     def _inline_image_jobs(
         self, comments: list[dict[str, Any]]
     ) -> list[tuple[str, str]]:
         jobs: list[tuple[str, str]] = []
+        used: set[str] = set()
         for comment in comments:
             if not isinstance(comment, dict):
                 continue
-            _text, inline = comment_history_and_inline_images(
-                comment.get("content"), comment.get("attachments")
+            _text, inline, _files = comment_history_and_inline_images(
+                comment.get("content"), comment.get("attachments"), used
             )
             jobs.extend(inline)
         return jobs

@@ -162,39 +162,49 @@ def inline_image_filename(src: str, used: set[str]) -> str:
 
 
 def comment_history_and_inline_images(
-    content: Any, attachments: Any
-) -> tuple[str, list[tuple[str, str]]]:
-    """History text, and inline pictures as (source url, saved file name).
+    content: Any,
+    attachments: Any,
+    used: set[str] | None = None,
+) -> tuple[str, list[tuple[str, str]], list[tuple[str, str]]]:
+    """History text, inline pictures, and comment files.
 
-    Attachment pictures are named in the markdown. Their bytes still come
-    from the attachment download. Inline pictures are downloaded later under
-    the same saved name; the short-lived Okdesk address is not stored.
+    Inline pictures are ``(source url, saved file name)``. Comment files are
+    ``(attachment id, saved file name)`` — pictures and other files. A picture
+    is ``![name](name)``; any other comment file is ``[name](name)``. ``used``
+    is one set for every comment of the snapshot, so a second ``photo.jpg``
+    becomes ``photo-2.jpg`` in the text and on disk. The Okdesk address is not
+    stored. ``&amp;`` in an image ``src`` is decoded before the download.
     """
-    used: set[str] = set()
-    image_names: list[str] = []
-    for _file_id, name in iter_attachments(attachments):
+    names = used if used is not None else set()
+    lines: list[str] = []
+    files: list[tuple[str, str]] = []
+    for file_id, name in iter_attachments(attachments):
         safe = sanitize_filename(name)
-        if not safe or not is_image_filename(safe):
+        if not safe:
             continue
-        image_names.append(_unique_filename(safe, used))
+        saved = _unique_filename(safe, names)
+        if is_image_filename(saved):
+            lines.append(f"![{saved}]({saved})")
+        else:
+            lines.append(f"[{saved}]({saved})")
+        files.append((file_id, saved))
     inline: list[tuple[str, str]] = []
-    html = "" if content is None else str(content)
+    html_text = "" if content is None else str(content)
 
     def strip_img(match: re.Match[str]) -> str:
         src_match = _SRC_ATTR_RE.search(match.group(0))
-        src = src_match.group(2).strip() if src_match else ""
+        src = _html.unescape(src_match.group(2)).strip() if src_match else ""
         if not src or src.lower().startswith(("data:", "javascript:")):
             return ""
-        name = inline_image_filename(src, used)
-        image_names.append(name)
+        name = inline_image_filename(src, names)
+        lines.append(f"![{name}]({name})")
         inline.append((src, name))
         return ""
 
-    text = html_to_plain(_IMG_TAG_RE.sub(strip_img, html))
-    lines = [f"![{name}]({name})" for name in image_names]
+    text = html_to_plain(_IMG_TAG_RE.sub(strip_img, html_text))
     if lines:
         text = f"{text}\n\n" + "\n".join(lines) if text else "\n".join(lines)
-    return text, inline
+    return text, inline, files
 
 
 def description_from_issue(issue: dict[str, Any]) -> str:

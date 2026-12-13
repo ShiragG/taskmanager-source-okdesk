@@ -347,24 +347,26 @@ def test_get_item_maps_fields_and_history():
     assert len(draft.history) == 1
     entry = draft.history[0]
     assert entry.user_name == "Иванов Виталий"
-    assert entry.comment == "Комментарий инженера"
+    assert entry.comment == "Комментарий инженера\n\n[note.txt](note.txt)"
+    assert "token=" not in entry.comment
     assert entry.date == "2018-12-24T14:38:43.442+03:00"
 
 
 def test_history_names_attachment_and_inline_images_without_okdesk_url():
     from okdesk_source.mapping import comment_history_and_inline_images
 
-    text, inline = comment_history_and_inline_images(
+    text, inline, files = comment_history_and_inline_images(
         '<p>Смотри</p><img src="https://static.okdesk.ru/shot.png?token=short">',
         [{"id": 9, "attachment_file_name": "photo.jpg"}, {"id": 10, "attachment_file_name": "note.txt"}],
     )
     assert "Смотри" in text
     assert "![photo.jpg](photo.jpg)" in text
     assert "![shot.png](shot.png)" in text
-    assert "note.txt" not in text
+    assert "[note.txt](note.txt)" in text
     assert "okdesk.ru" not in text
     assert "token=" not in text
     assert inline == [("https://static.okdesk.ru/shot.png?token=short", "shot.png")]
+    assert files == [("9", "photo.jpg"), ("10", "note.txt")]
 
 
 def test_download_saves_inline_image_under_history_name(tmp_path: Path):
@@ -402,28 +404,99 @@ def test_download_saves_inline_image_under_history_name(tmp_path: Path):
     assert attachment.called
 
 
-def test_history_snapshot_saves_inline_image_not_attachment(tmp_path: Path):
+def test_history_snapshot_saves_comment_file_not_issue_jpg(tmp_path: Path):
     plugin = _configured_plugin()
     comments = [
         {
             "id": 1,
-            "content": '<p>Смотри</p><img src="https://static.okdesk.ru/shot.png?token=short">',
+            "content": (
+                "<p>Смотри</p>"
+                '<img src="https://pkz.okdesk.ru/ckeditor/pictures/5'
+                '?token=short&amp;style=original">'
+            ),
             "published_at": "2020-01-01T00:00:00.000+03:00",
             "author": {"name": "Иванов"},
-            "attachments": [{"id": 3, "attachment_file_name": "photo.jpg"}],
+            "attachments": [{"id": 9, "attachment_file_name": "note.txt"}],
         }
     ]
     with (
         patch.object(plugin._client, "list_comments", return_value=comments),
-        patch.object(plugin._client, "download_attachment") as attachment,
+        patch.object(
+            plugin._client, "download_attachment", return_value=b"NOTE"
+        ) as attachment,
         patch.object(plugin._client, "download_url", return_value=b"PNG") as inline,
+        patch.object(plugin._client, "get_issue") as issue,
     ):
         saved = plugin.download_history_images("1", str(tmp_path))
-    assert saved == ["shot.png"]
-    assert (tmp_path / "shot.png").read_bytes() == b"PNG"
+    entry = plugin._history_from_comments(comments)[0]
+    assert "[note.txt](note.txt)" in entry.comment
+    assert "![5.png](5.png)" in entry.comment
+    assert "token=" not in entry.comment
+    assert saved == ["5.png", "note.txt"]
+    assert (tmp_path / "note.txt").read_bytes() == b"NOTE"
+    assert (tmp_path / "5.png").read_bytes() == b"PNG"
     assert not (tmp_path / "photo.jpg").exists()
-    inline.assert_called_once_with("https://static.okdesk.ru/shot.png?token=short")
-    attachment.assert_not_called()
+    inline.assert_called_once_with(
+        "https://pkz.okdesk.ru/ckeditor/pictures/5?token=short&style=original"
+    )
+    attachment.assert_called_once_with("1", "9")
+    issue.assert_not_called()
+
+
+def test_second_photo_jpg_is_renamed_in_the_snapshot_and_on_disk(tmp_path: Path):
+    plugin = _configured_plugin()
+    comments = [
+        {
+            "id": 1,
+            "content": "<p>первый</p>",
+            "author": {"name": "А"},
+            "attachments": [{"id": 1, "attachment_file_name": "photo.jpg"}],
+        },
+        {
+            "id": 2,
+            "content": "<p>второй</p>",
+            "author": {"name": "Б"},
+            "attachments": [{"id": 2, "attachment_file_name": "photo.jpg"}],
+        },
+    ]
+
+    def attachment(_issue_id, file_id):
+        return b"ONE" if str(file_id) == "1" else b"TWO"
+
+    with (
+        patch.object(plugin._client, "list_comments", return_value=comments),
+        patch.object(plugin._client, "download_attachment", side_effect=attachment),
+    ):
+        saved = plugin.download_history_images("1", str(tmp_path))
+        history = plugin._history_from_comments(comments)
+    assert saved == ["photo.jpg", "photo-2.jpg"]
+    assert (tmp_path / "photo.jpg").read_bytes() == b"ONE"
+    assert (tmp_path / "photo-2.jpg").read_bytes() == b"TWO"
+    assert "![photo.jpg](photo.jpg)" in history[0].comment
+    assert "photo-2.jpg" not in history[0].comment
+    assert "![photo-2.jpg](photo-2.jpg)" in history[1].comment
+
+
+def test_byte_download_accepts_any_type_and_json_stays_json():
+    client = _client()
+    accepted: list[str] = []
+
+    def fake_http(req):
+        accepted.append(req.get_header("Accept"))
+        url = req.full_url
+        if "ckeditor/pictures" in url:
+            assert "style=original" in url
+            assert "&amp;" not in url
+            return 200, {"Content-Type": "image/jpeg"}, b"IMG"
+        return _api_http([])(req)
+
+    with patch.object(client, "_do_http", side_effect=fake_http):
+        data = client.download_url(
+            "https://pkz.okdesk.ru/ckeditor/pictures/5?token=a&style=original"
+        )
+        client.list_statuses()
+    assert data == b"IMG"
+    assert accepted == ["*/*", "application/json"]
 
 
 def test_history_snapshot_skips_an_image_already_in_the_folder(tmp_path: Path):
